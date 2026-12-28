@@ -447,6 +447,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   to 10 ms for the first readers to identify the groups. This lets them skip unrelated
   rows before decoding other columns. Each aggregate still includes every row of its group.
 
+- The end of a query's output reaches the client before the server drops the query's plan. What
+  a query's operators output is gathered only if it reads a versioned table, as only that is kept
+  for planning later queries. Both help short queries over many files on many cores most.
+
 - Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
   Scans with at least eight streams can start with two files or row groups when statistics
   suggest each could fill the limit. The scan opens more as readers fall short. If the
