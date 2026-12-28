@@ -526,6 +526,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reads fewer bytes than `build_once_min_bytes` skips the search for repeated parts to
   evaluate up front.
 
+- `ORDER BY ... LIMIT` over a wide Parquet table prepares the reads of the rows it returns faster:
+  the schema of the table's columns is no longer derived again for each of the parallel reads.
+
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
   times its compressed bytes a row. The scan measures its join filters in the order the joins
