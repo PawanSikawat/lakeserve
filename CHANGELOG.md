@@ -510,6 +510,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   own share over what those filters keep, rather than counting them twice. The join reorder and
   every later rule read the same estimate, so join order, build sides and modes follow it.
 
+- Queries over the same Parquet files share what planning reads of them: the server keeps the files'
+  groups, statistics and row groups from the first scan on. Each scan still lists the files, and
+  plans them anew if one was added, removed or changed. `parquet.file_statistics_cache.type` set to
+  `none` turns this off, and `session` keeps them for the session alone.
+
 - When two tables have many of the same customers and items, they may still have few
   customer and item pairs in common. For joins on several columns, the planner now
   estimates that overlap when the combinations are sparse and both tables have nulls in
