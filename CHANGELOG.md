@@ -19,13 +19,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   deletes, no longer claim the table's sort order. See
   [Sorted tables](docs/iceberg.md#sorted-tables).
 
-- The join reorder prices the files and row groups that a join's dynamic filter lets
-  the scans of its probe side skip, from the key bounds that planning reads in the files'
-  footers. A small dimension whose keys lie in a narrow range, such as a few days of dates,
-  now builds against the fact table that is clustered by that key, so that its filter
-  reaches the scan. Plans change only for scans whose row groups or files the key tells
-  apart. Set `optimizer.scan_read_weight = 0` to leave scans unpriced.
-
 - On a cluster, [scan steering](docs/cluster.md#moving-work-as-a-stage-runs) uses a
   worker's measured scan rate to estimate a peer's progress before its first report.
   This helps repeated selective scans keep ranges on workers that cached their filters.
@@ -301,6 +294,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- The join reorder can price the files and row groups that a join's dynamic filter lets
+  the scans of its probe side skip, from the key bounds in the files' footers. Set
+  `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
+  keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
+  by that key. It is off by default.
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See
