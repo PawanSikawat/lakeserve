@@ -439,6 +439,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Ordered scans, single-file scans and scans without usable estimates keep their
   usual parallelism.
 
+- Copy-on-write `DELETE` and `UPDATE` of Iceberg tables first find the files with changed rows,
+  reading only the columns of the condition, and then copy those files in about the order of
+  their rows, instead of sorting all rows by file. On one server, changing 1% of 10 million rows
+  in one file took a third of the time and a sixth of the memory. Conditions with subqueries or
+  volatile functions, and `MERGE`, run as before.
+
 - For Iceberg lookups on remote stores with a block cache, planning skips Bloom
   reads for row groups whose exact integer bounds exclude every lookup key. It
   can check small filters already in memory, often fetched with the footer, and
