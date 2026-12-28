@@ -541,6 +541,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   It also estimates each condition of a join filter once, saving work on complex `OR`
   expressions. Both changes apply locally and on a cluster.
 
+- Joins on inequalities alone, which compare every pair of rows, use every core when the table
+  they probe with has few row groups. They ran on as many cores as it had row groups. A server
+  with less than 64 MiB of query memory for each core runs them as before.
+
 - When choosing which side of a join to collect into one hash table, the planner checks the
   estimated row size against the space the fixed-width columns take in memory. Compressed file
   sizes could make a wide join result look cheaper to collect than a narrow table, as in TPC-DS
