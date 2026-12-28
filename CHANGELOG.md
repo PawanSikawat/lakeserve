@@ -397,6 +397,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   same large limits took 6 to 8 times less. On a cluster these scans run on the coordinator. Set
   `datafusion.optimizer.enable_sort_pushdown = false` to keep the sort.
 
+- Queries over wide views plan faster. A select list that names many columns of a wide input,
+  such as a view of every column of a Parquet file, looks each name up in an index of the
+  input's columns rather than comparing it with all of them.
+
 - Planning a query over unchanged local Parquet files whose footers are cached reuses what
   it derived from each footer, the schema it inferred, the statistics it merged and each
   file's row-group statistics, instead of deriving them for every query. With the changes
