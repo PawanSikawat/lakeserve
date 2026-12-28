@@ -232,6 +232,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   to commit. Closing admission used to refuse the final flush along with new requests.
 - `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
+- `median(DISTINCT x)` and `percentile(DISTINCT x, p)` count equal values once. They ignored
+  `DISTINCT`. `percentile` of a dictionary-encoded string column returns a string instead of
+  NULL.
+
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
   for operators that change which rows are returned.
 - Large SQL requests (64 KiB or more), including `INSERT ... VALUES`, now run parsing and
