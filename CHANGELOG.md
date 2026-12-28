@@ -529,6 +529,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Under sustained load the coordinator can send a whole run to a less busy worker once the
   expected savings cover the cost of warming its cache.
 
+- Listing a directory of local files, as every query over local files does, asks the file system
+  for each file once instead of twice. The files, their order and their ETags are as before. A
+  file whose metadata cannot be read, as in a directory without the permission to search it, now
+  fails the query, which left the file out before; one that is gone is still left out.
+
 - Planning a join estimates the selectivity of a scan's dynamic filter for ordering only
   when its column sizes could move it ahead of another filter. On a cluster, a query that
   reads fewer bytes than `build_once_min_bytes` skips the search for repeated parts to
