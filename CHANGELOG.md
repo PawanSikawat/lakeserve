@@ -430,6 +430,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   length. Functions and casts that make or read strings or other types keep the original
   target.
 
+- A single-process server keeps decoded columns of immutable local Parquet files in memory from
+  their second recent read, so that later scans neither read nor decode them. They take at most a
+  quarter of the server's memory, give it back to queries, and shrink when the OS has to reread
+  files. Set `parquet.decoded_batches.enabled = false` to keep none. See
+  [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches) for the metrics.
+
 - When planning parallel Parquet scans, Lakeserve can skip files whose exact statistics
   rule out a filter before splitting the remaining files into row groups. This saves work
   opening ranges and starting partitions. Listings also compute the schema fingerprint
