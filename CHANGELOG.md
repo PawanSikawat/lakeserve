@@ -428,6 +428,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the original plan’s key. When the selected rows come from one file,
   readers can fetch different row groups in parallel.
 
+- A server keeps the parsed plans of recent SQL queries by their exact text, so that a query sent
+  again over Spark Connect or HTTP is not parsed again. Names, settings and files are looked up each
+  time as before.
+
 - Decimal division uses 128-bit arithmetic when the scaled values fit. Dividing by a
   constant can take a single multiplication when the result is exact at the requested
   scale. Spark rounding and overflow behaviour are unchanged.
