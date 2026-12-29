@@ -36,6 +36,7 @@ mod tests {
     use lakeserve_system_store::catalog::SystemCatalog;
 
     mod aggregate_arguments;
+    mod batch_shapes;
     mod column_groups;
     mod computed_nans;
     mod copy_on_write;
@@ -72,6 +73,7 @@ mod tests {
     mod storage_credentials;
     mod struct_comparisons;
     mod tables;
+    mod text_readers;
     mod time_travel;
     mod variant_writes;
     mod view_subquery;

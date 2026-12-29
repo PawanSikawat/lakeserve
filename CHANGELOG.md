@@ -187,6 +187,47 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   columns after skipping rows. Batches could arrive out of order and leave gaps or
   repeat rows when a client read the result a page at a time.
 
+- `from_json`, `from_csv` and `from_xml` read text as Spark does. A value of another type leaves
+  its field NULL, where `from_csv` failed the query. CSV keeps the spaces around a value, reads
+  quotes and escapes, and no longer ignores the options `quote`, `escape`, `comment`, `nullValue`,
+  `emptyValue`, `nanValue`, `positiveInf`, `negativeInf`, `mode` and `columnNameOfCorruptRecord`.
+  XML matches names in any case, keeps the last of a repeated element and reads maps. A schema
+  with a `NOT NULL` field no longer crashes `from_json`, and one with a VARIANT field or a map
+  whose keys are not strings is refused when the query is planned.
+
+- A string with a time after its date, such as `2024-01-02T03:04:05`, is cast to a DATE. It failed
+  the query, or was NULL with `try_cast`.
+
+- BINARY values in an array, map or struct are cast to a STRING as their text, not as hex bytes.
+
+- `from_json`, `from_csv`, `from_xml`, `to_json`, `to_csv` and `to_xml` with a column in their
+  options used the options of the first row for every row of a batch. They are refused when the
+  query is planned, as in Spark.
+
+- `to_char` with a column of formats used the first one for every row of a batch. It is refused when
+  the query is planned, as in Spark.
+
+- `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
+  It is 1 or 0 for each row.
+
+- `date_trunc`, `sha2`, `encode`, `decode` and `variant_get` accept a column for the unit, length,
+  character set or path. `sha2` with another length is NULL.
+
+- One value that `try_to_binary` could not read made it return NULL for every row of its batch.
+
+- `to_number` and `try_to_number` check the text against the format as Spark does, and return the
+  decimal type of the format.
+
+- `parse_url` and `try_parse_url` return the parts of a URL as they are written, as Spark does.
+  They lowered the case of the host, resolved `..`, left out a default port, returned no path for
+  `/` and decoded the parameters of a query. A NULL parameter name returned the whole query.
+
+- `unhex`, `conv`, `str_to_map`, `array_except`, `array_union`, `array_intersect` and
+  `arrays_overlap` failed on some string or array columns of a table, though they worked on
+  literals, and so did `to_char` with `hex`, `st_geogfromwkb` and `st_geomfromwkb` on BINARY
+  columns. `json_array_length` of an object, `is_valid_utf8` of a NULL and `array_insert` at a NULL
+  position are NULL.
+
 - `from_json`, `from_csv`, `from_xml`, `to_number` and `try_to_number` no longer fail when a filter
   leaves a batch without rows. `SELECT from_json(v, 'a INT') FROM t WHERE ...` reported a missing
   schema string, although the schema was given
