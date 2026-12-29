@@ -655,6 +655,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   shape (the same plan but for the data its scans read and the literals that choose rows) left it,
   or when the group columns' distinct counts say the groups cannot fit. A run with a new constant,
   or over newly ingested files, no longer starts cold.
+- On its first run, a fused `GROUP BY` with many repeated keys can now keep a partial table
+  when the group keys and aggregates have fixed widths and the table fits in memory. This
+  avoids writing duplicate rows to disk even when the full input would exceed the memory limit.
 - A hash join that collects its build side and keeps it (`LEFT`, `FULL`, semi, anti and `EXISTS`
   joins) emits the build rows left after probing from all of its partitions, each a share, when the
   build side has at least 2^18 rows. The last partition to finish probing used to emit them all
