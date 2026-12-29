@@ -322,6 +322,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   data files each hold one value in every column, such as a table partitioned by the columns
   that vary, or one of single-row inserts. They failed with `Physical input schema should be
   the same as the one converted from logical input schema`.
+- The installer verifies that the downloaded binary can start before replacing an existing
+  installation. If the new build cannot run, the installer fails and keeps the previous binary.
 - A filter that holds a list of a column's values and another condition on that column, as
   `year IN (1999, 2000) AND year = 1999` does where an outer query's filter meets a subquery's or
   CTE's, is reduced to the values both admit (`year = 1999`). Estimates took the two as independent
