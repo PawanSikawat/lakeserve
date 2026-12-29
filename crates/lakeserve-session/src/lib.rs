@@ -55,6 +55,7 @@ mod tests {
     mod insert_partition;
     mod joined_ranges;
     mod kept_plans;
+    mod lateral_joins;
     mod listing_reads;
     mod local_drop;
     mod materialize_index;
