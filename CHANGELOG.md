@@ -625,6 +625,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.
 
+- Joins whose keys have different integer types, such as an `INT` column of a large table and the
+  `BIGINT` key of a small one, are ordered as if the types matched. The cast of the key used to
+  keep the joins below it in the order in which the query named them. TPC-DS q72 at SF 10 with such
+  keys took 0.4 s instead of 12.2 s.
+
+- On a cluster, a join input that aggregates many rows of narrow columns, such as `INT` keys, is
+  computed once and sent to the workers, as one of wide columns already was. Each worker used to
+  compute all of it, which took more memory.
+
 - Several functions take a fraction of the CPU time per row that they did: `split`, `levenshtein`,
   `round` and `bround` of a DOUBLE, `str_to_map`, `date_format`, `from_unixtime`, `parse_json`,
   `to_json` of a VARIANT and `regexp_count`. [bench/functions](bench/functions) measures about 150
