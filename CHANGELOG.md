@@ -54,6 +54,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   The default `auto` mode uses statistics already read from the files.
   Set `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
 
+- Spark Connect clients on the same machine or private network receive results uncompressed.
+  PySpark accepts gzip on every call, and compressing kept one core busy: 10 million rows of
+  three numbers took 4.9 s to deliver, and now take 0.2 s. Clients elsewhere still receive
+  compressed results. Set `spark.response_compression = always` to compress for all of them,
+  for example if clients connect through a VPN slower than about 450 Mbit/s.
+
 - With peer reads, large unbucketed S3 scans and smaller scans split using measured CPU
   costs can [place ranges by estimated finish time](docs/cluster.md#placement-under-load)
   even on an idle cluster. Set `lakeserve.distributed.fanout_load_bound` to a positive
