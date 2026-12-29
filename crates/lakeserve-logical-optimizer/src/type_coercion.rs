@@ -78,7 +78,8 @@ use lakeserve_function::scalar::datetime::timestamp_cast::session_wall_clock;
 
 use crate::session_timestamp::convert_session_timestamp_casts;
 use crate::type_coercion::struct_names::{
-    compare_all_by_position, compare_by_position, compare_with_subquery_by_position,
+    cast_by_name, compare_all_by_position, compare_by_position, compare_with_subquery_by_position,
+    with_case_of,
 };
 
 mod struct_names;
@@ -1478,7 +1479,9 @@ fn coerce_arguments_for_signature<F: UDFCoercionExt>(
     expressions
         .into_iter()
         .zip(coerced_types)
-        .map(|(expr, data_type)| expr.cast_to(&data_type, schema))
+        .map(|(expr, data_type)| {
+            cast_by_name(expr, &data_type, schema)?.cast_to(&data_type, schema)
+        })
         .collect()
 }
 
@@ -1496,7 +1499,10 @@ fn coerce_scalar_function_arguments_for_signature<F: UDFCoercionExt>(
     expressions
         .into_iter()
         .zip(coerced_types)
-        .map(|(expr, data_type)| coerce_scalar_function_argument(expr, &data_type, schema))
+        .map(|(expr, data_type)| {
+            let expr = cast_by_name(expr, &data_type, schema)?;
+            coerce_scalar_function_argument(expr, &data_type, schema)
+        })
         .collect()
 }
 
@@ -1668,6 +1674,13 @@ fn coerce_case_expression(
             }
         })?;
 
+    // Spark names the fields of the result as the first branch does.
+    let first_type = then_types.iter().find(|data_type| data_type.is_nested());
+    let then_else_coerce_type = match first_type {
+        Some(first) => with_case_of(&then_else_coerce_type, first),
+        None => then_else_coerce_type,
+    };
+
     // do cast if found common coercible types
     let case_expr = case
         .expr
@@ -1689,13 +1702,17 @@ fn coerce_case_expression(
                     Box::new(e),
                 )
             })?;
+            let then = cast_by_name(*then, &then_else_coerce_type, schema)?;
             let then = then.cast_to(&then_else_coerce_type, schema)?;
             Ok((Box::new(when), Box::new(then)))
         })
         .collect::<Result<Vec<_>>>()?;
     let else_expr = case
         .else_expr
-        .map(|expr| expr.cast_to(&then_else_coerce_type, schema))
+        .map(|expr| {
+            cast_by_name(*expr, &then_else_coerce_type, schema)?
+                .cast_to(&then_else_coerce_type, schema)
+        })
         .transpose()?
         .map(Box::new);
 
