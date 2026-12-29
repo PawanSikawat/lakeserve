@@ -563,6 +563,127 @@ fn pages_that_free_no_memory_make_no_room() {
     let arbiter = arbiter(&shared);
     assert!(!arbiter.admit(Held::reserved(0), 3000 * MIB, true));
     assert_eq!(shared.used(Held::reserved(0)), 1536 * MIB);
+    assert_eq!(pages.held(), 0);
+}
+
+#[test]
+fn pages_make_room_above_the_hard_limit_too() {
+    let pages = Pages::new(1024 * MIB, 2048 * MIB);
+    let process = Process::new(1536 * MIB, 1536 * MIB);
+    let elastic = ShrinkingPages {
+        pages: Arc::clone(&pages),
+        process: process.clone(),
+        freed: true,
+    };
+    // As on a small server, whose hard limit is its budget.
+    let options = GovernorOptions {
+        hard_limit: 4096 * MIB,
+        metadata_room: 0,
+        ..options()
+    };
+    let shared = process.with_elastic(options, Box::new(|| 0), Some(Arc::new(elastic)));
+    let arbiter = arbiter(&shared);
+    process.allocate((2600 * MIB).cast_signed());
+    shared.measure();
+    shared.pressure.store(true, Ordering::Relaxed);
+    // 40 MiB above the limit, and 16 more to grow: the pages give them.
+    assert!(arbiter.admit(Held::reserved(0), 16 * MIB, true));
+    assert_eq!(pages.held(), 968 * MIB);
+    // What they cannot give is refused.
+    assert!(!arbiter.admit(Held::reserved(0), 1024 * MIB, true));
+    assert_eq!(pages.held(), 0);
+}
+
+/// Pages that may shrink only where what they free goes back to the OS at once.
+#[cfg(feature = "mimalloc")]
+struct ReturnedPages(ShrinkingPages);
+
+#[cfg(feature = "mimalloc")]
+impl ElasticMemory for ReturnedPages {
+    fn held(&self) -> usize {
+        self.0.held()
+    }
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+    fn limit(&self) -> usize {
+        self.0.limit()
+    }
+    fn resize(&self, capacity: usize) -> usize {
+        assert!(lakeserve_memory::mimalloc::returns_freed());
+        self.0.resize(capacity)
+    }
+}
+
+#[cfg(feature = "mimalloc")]
+#[test]
+fn what_pages_give_back_goes_to_the_os_at_once() {
+    let pages = Pages::new(1024 * MIB, 2048 * MIB);
+    let process = Process::new(1536 * MIB, 1536 * MIB);
+    let elastic = ReturnedPages(ShrinkingPages {
+        pages: Arc::clone(&pages),
+        process: process.clone(),
+        freed: true,
+    });
+    let options = GovernorOptions {
+        metadata_room: 0,
+        ..options()
+    };
+    let shared = process.with_elastic(options, Box::new(|| 0), Some(Arc::new(elastic)));
+    assert!(arbiter(&shared).admit(Held::reserved(0), 3000 * MIB, true));
+    assert_eq!(pages.held(), 584 * MIB);
+    assert!(!lakeserve_memory::mimalloc::returns_freed());
+}
+
+/// Pages of which batches still share the first `shared` bytes evicted, which frees nothing.
+struct PartlySharedPages {
+    pages: Arc<Pages>,
+    process: Process,
+    shared: AtomicUsize,
+    resized: AtomicUsize,
+}
+
+impl ElasticMemory for PartlySharedPages {
+    fn held(&self) -> usize {
+        self.pages.held()
+    }
+    fn capacity(&self) -> usize {
+        self.pages.capacity()
+    }
+    fn limit(&self) -> usize {
+        self.pages.limit()
+    }
+    fn resize(&self, capacity: usize) -> usize {
+        self.resized.fetch_add(1, Ordering::Relaxed);
+        let given = self.pages.resize(capacity);
+        let shared = self.shared.load(Ordering::Relaxed).min(given);
+        self.shared.fetch_sub(shared, Ordering::Relaxed);
+        self.process.allocate(-(given - shared).cast_signed());
+        given
+    }
+}
+
+#[test]
+fn a_query_is_not_refused_a_little_while_pages_hold_memory() {
+    const KIB: usize = 1 << 10;
+    let pages = Pages::new(1024 * MIB, 2048 * MIB);
+    let process = Process::new(1536 * MIB, 1536 * MIB);
+    let elastic = Arc::new(PartlySharedPages {
+        pages: Arc::clone(&pages),
+        process: process.clone(),
+        shared: AtomicUsize::new(100 * MIB),
+        resized: AtomicUsize::new(0),
+    });
+    let options = GovernorOptions {
+        metadata_room: 0,
+        ..options()
+    };
+    let shared = process.with_elastic(options, Box::new(|| 0), Some(Arc::clone(&elastic) as _));
+    // 16 KiB beyond the budget, which the first pages evicted do not free.
+    assert!(arbiter(&shared).admit(Held::reserved(0), 2560 * MIB + 16 * KIB, true));
+    // The pages give more each time, so that they are asked a few times only, and keep the rest.
+    assert!(elastic.resized.load(Ordering::Relaxed) <= 16);
+    assert!(pages.held() >= 768 * MIB);
 }
 
 /// Pages of which another thread evicts what it is asked for just before `resize` does.
