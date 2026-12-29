@@ -46,6 +46,7 @@ mod tests {
     mod fingerprint;
     mod function_rows;
     mod functions;
+    mod grouping_sets;
     mod insert;
     mod insert_partition;
     mod kept_plans;
