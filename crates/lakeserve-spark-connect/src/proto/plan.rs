@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use lakeserve_common::spec;
+use lakeserve_common::stack::deeper;
 use lakeserve_common::unsupported::{self, UserCodeKind};
 use lakeserve_sql_analyzer::expression::{from_ast_expression, from_ast_object_name};
 use lakeserve_sql_analyzer::parser::{
@@ -185,6 +186,12 @@ impl TryFrom<RelType> for RelationNode {
     type Error = SparkError;
 
     fn try_from(rel_type: RelType) -> SparkResult<RelationNode> {
+        deeper(|| Self::from_nested(rel_type))
+    }
+}
+
+impl RelationNode {
+    fn from_nested(rel_type: RelType) -> SparkResult<RelationNode> {
         match rel_type {
             RelType::Read(read) => {
                 use sc::read::{DataSource, NamedTable, ReadType};

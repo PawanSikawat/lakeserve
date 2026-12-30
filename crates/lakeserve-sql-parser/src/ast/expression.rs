@@ -828,7 +828,21 @@ where
     T: Clone + 'a,
     S: Clone,
 {
+    /// Builds the expression. It recurses once for each fragment that nests another, on a stack
+    /// that grows, but for chains of binary operators, which nest as deep as they are long.
     fn build<I, E>(self) -> Result<Expr, E::Error>
+    where
+        I: Input<'a, Token = T, Span = S>,
+        E: ParserExtra<'a, I> + 'a,
+        E::Error: LabelError<'a, I, TokenLabel>,
+    {
+        /// More than a level takes, in any build.
+        const RED_ZONE: usize = 256 * 1024;
+        const SEGMENT: usize = 4 * 1024 * 1024;
+        stacker::maybe_grow(RED_ZONE, SEGMENT, || self.build_nested::<I, E>())
+    }
+
+    fn build_nested<I, E>(self) -> Result<Expr, E::Error>
     where
         I: Input<'a, Token = T, Span = S>,
         E: ParserExtra<'a, I> + 'a,
@@ -839,14 +853,7 @@ where
             ExprFragment::UnaryOperator { op, expr } => {
                 Ok(Expr::UnaryOperator(op, Box::new(expr.build::<I, E>()?)))
             }
-            ExprFragment::BinaryOperator { left, op, right } => match op {
-                BinaryOperator::And(and) => left.build_logical_and::<I, E>(and, *right),
-                _ => Ok(Expr::BinaryOperator(
-                    Box::new(left.build::<I, E>()?),
-                    op,
-                    Box::new(right.build::<I, E>()?),
-                )),
-            },
+            fragment @ ExprFragment::BinaryOperator { .. } => fragment.build_chain::<I, E>(),
             ExprFragment::Modifier { expr, modifier } => {
                 let expr = expr.build::<I, E>()?;
                 match modifier {
@@ -974,36 +981,62 @@ where
         }
     }
 
-    fn build_logical_and<I, E>(mut self, and: And, other: Self) -> Result<Expr, E::Error>
+    /// Builds binary operators that nest on the left, as `((a AND b) OR c)`, without recursing
+    /// for each of them.
+    fn build_chain<I, E>(self) -> Result<Expr, E::Error>
     where
         I: Input<'a, Token = T, Span = S>,
         E: ParserExtra<'a, I> + 'a,
         E::Error: LabelError<'a, I, TokenLabel>,
     {
-        // Find the right-most leaf in the left expression tree,
-        // and rewrite the expression if the leaf is the `BETWEEN` operator.
-        // This would allow expressions such as `a AND b BETWEEN c AND d` to be parsed correctly.
-        // The Pratt parser returns `((a AND (b BETWEEN c)) AND d)` for such a case,
-        // which needs to be rewritten as `(a AND (b BETWEEN c AND d))`.
-        let mut current = &mut self;
+        let mut reversed = vec![];
+        let mut first = self;
+        while let ExprFragment::BinaryOperator { left, op, right } = first {
+            reversed.push((op, *right));
+            first = *left;
+        }
+        // The operators with their right operands, and the last operand so far.
+        let mut chain = Vec::with_capacity(reversed.len());
+        let mut last = first;
+        for (op, right) in reversed.into_iter().rev() {
+            if let BinaryOperator::And(and) = &op
+                && let Some(between) = last.open_between()
+            {
+                between.close_between::<I, E>(and.clone(), right)?;
+                continue;
+            }
+            chain.push((std::mem::replace(&mut last, right), op));
+        }
+        let mut chain = chain.into_iter();
+        let Some((first, mut op)) = chain.next() else {
+            return last.build::<I, E>();
+        };
+        let mut expr = first.build::<I, E>()?;
+        for (operand, next) in chain {
+            expr = Expr::BinaryOperator(Box::new(expr), op, Box::new(operand.build::<I, E>()?));
+            op = next;
+        }
+        Ok(Expr::BinaryOperator(
+            Box::new(expr),
+            op,
+            Box::new(last.build::<I, E>()?),
+        ))
+    }
+
+    /// The `BETWEEN` that an `AND` after this fragment belongs to: the right-most leaf of the
+    /// expression tree, if it is one that has no upper bound yet.
+    ///
+    /// This allows expressions such as `a AND b BETWEEN c AND d` to be parsed correctly. The Pratt
+    /// parser returns `((a AND (b BETWEEN c)) AND d)` for such a case, which needs to be rewritten
+    /// as `(a AND (b BETWEEN c AND d))`.
+    fn open_between(&mut self) -> Option<&mut Self> {
+        let mut current = self;
         loop {
             match current {
                 ExprFragment::InfixPredicate {
-                    left: expr,
-                    predicate: ExprInfixPredicate::Between(not, between),
-                    right: low,
+                    predicate: ExprInfixPredicate::Between(..),
                     ..
-                } => {
-                    *current = ExprFragment::Singleton(Expr::Between(
-                        Box::new(expr.clone().build::<I, E>()?),
-                        not.clone(),
-                        between.clone(),
-                        Box::new(low.clone().build::<I, E>()?),
-                        and,
-                        Box::new(other.build::<I, E>()?),
-                    ));
-                    return self.build::<I, E>();
-                }
+                } => return Some(current),
                 ExprFragment::UnaryOperator { expr: next, .. }
                 | ExprFragment::BinaryOperator { right: next, .. }
                 | ExprFragment::InfixPredicate { right: next, .. } => {
@@ -1012,14 +1045,35 @@ where
                 ExprFragment::Singleton(_)
                 | ExprFragment::Modifier { .. }
                 | ExprFragment::PostfixPredicate { .. }
-                | ExprFragment::Escape { .. } => break,
+                | ExprFragment::Escape { .. } => return None,
             }
         }
-        Ok(Expr::BinaryOperator(
-            Box::new(self.build::<I, E>()?),
-            BinaryOperator::And(and),
-            Box::new(other.build::<I, E>()?),
-        ))
+    }
+
+    /// Gives this `BETWEEN` its upper bound.
+    fn close_between<I, E>(&mut self, and: And, high: Self) -> Result<(), E::Error>
+    where
+        I: Input<'a, Token = T, Span = S>,
+        E: ParserExtra<'a, I> + 'a,
+        E::Error: LabelError<'a, I, TokenLabel>,
+    {
+        if let ExprFragment::InfixPredicate {
+            left: expr,
+            predicate: ExprInfixPredicate::Between(not, between),
+            right: low,
+            ..
+        } = self
+        {
+            *self = ExprFragment::Singleton(Expr::Between(
+                Box::new(expr.clone().build::<I, E>()?),
+                not.clone(),
+                between.clone(),
+                Box::new(low.clone().build::<I, E>()?),
+                and,
+                Box::new(high.build::<I, E>()?),
+            ));
+        }
+        Ok(())
     }
 }
 

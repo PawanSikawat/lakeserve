@@ -8,6 +8,7 @@ use datafusion_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Projection, Subquery, SubqueryAlias, build_join_schema,
 };
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -47,6 +48,7 @@ impl PlanResolver<'_> {
         {
             return Ok(right);
         }
+        make_room_to_resolve(&right).await?;
         let outer_ref_columns = right.all_out_ref_exprs();
 
         // If the right plan contains outer references deeper than the top-level

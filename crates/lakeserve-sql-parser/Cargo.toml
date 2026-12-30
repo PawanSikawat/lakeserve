@@ -20,6 +20,7 @@ either = { workspace = true }
 paste = { workspace = true }
 serde = { workspace = true }
 itertools = { workspace = true }
+stacker = { workspace = true }
 
 [dev-dependencies]
 lakeserve-common = { path = "../lakeserve-common" }

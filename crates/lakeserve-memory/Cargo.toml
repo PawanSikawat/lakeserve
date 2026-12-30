@@ -19,6 +19,7 @@ mimalloc = ["dep:rustfs-mimalloc-sys", "dep:libc"]
 futures = { workspace = true }
 log = { workspace = true }
 rustfs-mimalloc-sys = { workspace = true, optional = true }
+stacker = { workspace = true }
 
 [dev-dependencies]
 proptest = "1.11"

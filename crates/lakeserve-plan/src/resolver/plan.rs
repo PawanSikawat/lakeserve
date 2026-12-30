@@ -1,5 +1,6 @@
 use datafusion::logical_expr::LogicalPlan;
 use lakeserve_common::spec;
+use lakeserve_common::stack::Grown;
 use lakeserve_execution::options::LakeserveOptions;
 
 use crate::error::PlanResult;
@@ -51,6 +52,15 @@ impl PlanResolver<'_> {
 
     /// The named plan that `plan` runs, which `EXPLAIN` of it describes too.
     pub(super) async fn resolve_plan_to_run(
+        &self,
+        plan: spec::Plan,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<NamedPlan> {
+        // A view that it reads may nest far deeper than it does.
+        Grown::new(self.resolve_plan_with_room(plan, state)).await
+    }
+
+    async fn resolve_plan_with_room(
         &self,
         plan: spec::Plan,
         state: &mut PlanResolverState,

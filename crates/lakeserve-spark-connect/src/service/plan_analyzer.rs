@@ -362,6 +362,7 @@ fn is_streaming_query_node(node: &spec::QueryNode) -> bool {
         spec::QueryNode::SetOperation(s) => {
             is_streaming_query_plan(&s.left) || is_streaming_query_plan(&s.right)
         }
+        spec::QueryNode::UnionAll { inputs } => inputs.iter().any(is_streaming_query_plan),
         spec::QueryNode::CoGroupMap(c) => {
             is_streaming_query_plan(&c.input) || is_streaming_query_plan(&c.other)
         }

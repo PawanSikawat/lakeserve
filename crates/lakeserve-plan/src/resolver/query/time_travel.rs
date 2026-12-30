@@ -2,12 +2,14 @@ use std::sync::Arc;
 
 use chrono::{SecondsFormat, TimeZone, Utc};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion::physical_plan::collect;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::logical_plan::{FetchType, SkipType};
 use datafusion_expr::{EmptyRelation, Expr, Limit, LogicalPlan, Projection};
+use futures::TryStreamExt;
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::nesting::room_to_plan;
+use lakeserve_execution::memory_pool::execute_query;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -190,6 +192,12 @@ impl PlanResolver<'_> {
         }
         let expr = Self::cap_time_travel_scalar_subqueries(expr)?;
         let plan = Self::build_time_travel_scalar_plan(expr)?;
+        room_to_plan(&plan)?
+            .future(self.execute_time_travel_plan(plan))
+            .await
+    }
+
+    async fn execute_time_travel_plan(&self, plan: LogicalPlan) -> PlanResult<ScalarValue> {
         let session = self.ctx.state();
         let optimized = session.optimize(&plan)?;
         if let LogicalPlan::Projection(projection) = Self::through_scalar_limit(&optimized)
@@ -203,7 +211,9 @@ impl PlanResolver<'_> {
             .query_planner()
             .create_physical_plan(&optimized, &session)
             .await?;
-        let batches = collect(physical, session.task_ctx()).await?;
+        let batches: Vec<_> = execute_query(physical, session.task_ctx())?
+            .try_collect()
+            .await?;
         let mut total_rows = 0usize;
         let mut value = None;
         for batch in batches {

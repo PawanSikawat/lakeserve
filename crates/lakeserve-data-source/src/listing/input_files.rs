@@ -6,6 +6,7 @@ use datafusion::logical_expr::{LogicalPlan, TableScan};
 use datafusion::prelude::SessionContext;
 use datafusion_common::{DataFusionError, Result};
 use futures::TryStreamExt;
+use lakeserve_common_datafusion::nesting::room_to_plan;
 use url::Url;
 
 use crate::listing::table::ListingTableSource;
@@ -15,7 +16,7 @@ use crate::listing::utils::list_all_files;
 pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<String>> {
     // Optimize first, like Spark, so eliminated scans (e.g. `WHERE false`) contribute no files.
     let state = ctx.state();
-    let plan = state.optimize(&plan)?;
+    let plan = room_to_plan(&plan)?.run(|| state.optimize(&plan))?;
 
     // Collect the listing table sources referenced anywhere in the plan.
     let mut listing_sources: Vec<ListingTableSource> = vec![];

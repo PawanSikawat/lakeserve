@@ -34,6 +34,7 @@ use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::future::{BoxFuture, Either};
 use futures::{StreamExt, TryStreamExt};
+use lakeserve_common_datafusion::nesting::{room_to_run, stream_in_room};
 use lakeserve_common_datafusion::session::job::{
     Analyzed, JobAnalysis, JobRunner, Replan, WrittenFile,
 };
@@ -317,8 +318,9 @@ impl DistributedJobRunner {
         let grants = admitted.as_ref().map(Admitted::grants).unwrap_or_default();
         let (runner, ctx, counted) = (self.clone(), ctx.clone(), progress.clone());
         let runtime = &self.background.runtime;
+        let room = room_to_run(&plan)?;
         let (stream, kept) = runtime
-            .spawn(with_grant(grants, async move {
+            .spawn(room.future(with_grant(grants, async move {
                 // Cancelling the caller detaches this task. Keep the count with
                 // the work until placement fails or passes it to the stream.
                 let running = runner.cluster.as_ref().map(Cluster::start_query);
@@ -326,7 +328,7 @@ impl DistributedJobRunner {
                     .execute_placed(&ctx, plan, priority, counted, keeps)
                     .await?;
                 Ok::<_, DataFusionError>((released_at_end(stream, admitted, running), kept))
-            }))
+            })))
             .await
             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
         let stream = polled_on(runtime, stream, hold);
@@ -785,7 +787,10 @@ impl JobRunner for DistributedJobRunner {
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream> {
-        self.execute_job(ctx, plan, None).await
+        let room = room_to_run(&plan)?;
+        let stream = room.future(self.execute_job(ctx, plan, None)).await?;
+        // A run of it again starts as the stream is polled.
+        Ok(stream_in_room(room, stream))
     }
 
     async fn execute_analyzed(
@@ -801,7 +806,10 @@ impl JobRunner for DistributedJobRunner {
             })),
             ..self.clone()
         };
-        runner.execute_job(ctx, plan, None).await
+        let room = room_to_run(&plan)?;
+        let stream = room.future(runner.execute_job(ctx, plan, None)).await?;
+        // A run of it again starts as the stream is polled.
+        Ok(stream_in_room(room, stream))
     }
 
     async fn execute_replannable(
@@ -810,7 +818,12 @@ impl JobRunner for DistributedJobRunner {
         plan: Arc<dyn ExecutionPlan>,
         replan: Replan,
     ) -> Result<SendableRecordBatchStream> {
-        self.execute_job(ctx, plan, Some(replan)).await
+        let room = room_to_run(&plan)?;
+        let stream = room
+            .future(self.execute_job(ctx, plan, Some(replan)))
+            .await?;
+        // A run of it again starts as the stream is polled.
+        Ok(stream_in_room(room, stream))
     }
 
     async fn analyze(
@@ -818,7 +831,8 @@ impl JobRunner for DistributedJobRunner {
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<Analyzed> {
-        self.analyze_job(ctx, plan, None).await
+        let room = room_to_run(&plan)?;
+        room.future(self.analyze_job(ctx, plan, None)).await
     }
 
     async fn analyze_reusing(
@@ -827,7 +841,9 @@ impl JobRunner for DistributedJobRunner {
         plan: Arc<dyn ExecutionPlan>,
         analysis: Arc<JobAnalysis>,
     ) -> Result<Analyzed> {
-        self.analyze_job(ctx, plan, Some(analysis)).await
+        let room = room_to_run(&plan)?;
+        room.future(self.analyze_job(ctx, plan, Some(analysis)))
+            .await
     }
 
     fn explain(
@@ -838,57 +854,8 @@ impl JobRunner for DistributedJobRunner {
         let Some(cluster) = &self.cluster else {
             return Ok(None);
         };
-        // A query computes its materialized CTEs first and is placed with their rows
-        // (`evaluate_materialized_ctes`), which explaining does not compute.
-        if plan.exists(|node| Ok(node.is::<MaterializedCteExec>()))? {
-            return Ok(Some(
-                "Placement: decided once its common table expressions are evaluated".to_string(),
-            ));
-        }
-        let state = planning_state(ctx.state());
-        let plan = explained_group_limits(cluster, plan, &state)?;
-        // Where the query would run, and why, leads: a query the coordinator keeps whole shows
-        // only that, its plan being the one above.
-        let (plan, summary) = match distribute(cluster, plan, state.config())? {
-            Distributed::Placed { plan, summary } => (plan, summary),
-            // A query runs its uncorrelated scalar subqueries first and is placed with their
-            // values (`evaluate_scalar_subqueries`), which explaining does not run: where it then
-            // goes is not known yet.
-            Distributed::Unplaced(_, Some(detail)) if detail.reason == Reason::ScalarSubquery => {
-                return Ok(Some(
-                    "Placement: decided once its scalar subqueries are evaluated".to_string(),
-                ));
-            }
-            Distributed::Unplaced(why, detail) => {
-                return Ok(Some(match detail {
-                    Some(detail) => format!("Placement: coordinator ({}: {detail})", why.label()),
-                    None => format!("Placement: coordinator ({})", why.label()),
-                }));
-            }
-        };
-        let show_statistics = state.config_options().explain.show_statistics;
-        let registry = planning_statistics_registry(&state);
-        let render = |plan: &dyn ExecutionPlan, one_line: bool| {
-            let display = displayable(plan)
-                .set_show_statistics(show_statistics)
-                .set_statistics_registry(registry.cloned().unwrap_or_default());
-            if one_line {
-                display.one_line().to_string()
-            } else {
-                display.indent(true).to_string()
-            }
-        };
-        let mut text = format!("Placement: {summary}\n");
-        text.push_str(&render(plan.as_ref(), false));
-        plan.apply(|node| {
-            if let Some(gather) = node.downcast_ref::<GatherExec>() {
-                text.push_str("\nStage of ");
-                text.push_str(&render(gather, true));
-                text.push_str(&render(gather.stage().as_ref(), false));
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        Ok(Some(text))
+        let room = room_to_run(&plan)?;
+        room.run(|| explain_placement(cluster, ctx, plan)).map(Some)
     }
 
     fn can_place_buffered_write(&self, config: &SessionConfig, bytes: u64) -> bool {
@@ -1187,6 +1154,63 @@ async fn place(
     let (query, running) = local_queries.start();
     let plan = prepare_here(ctx, plan, Role::Local, running).await?;
     Ok((plan, Some(query)))
+}
+
+/// Where `plan` would run on `cluster`, and the plan as placed there.
+fn explain_placement(
+    cluster: &Cluster,
+    ctx: &SessionContext,
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<String> {
+    // A query computes its materialized CTEs first and is placed with their rows
+    // (`evaluate_materialized_ctes`), which explaining does not compute.
+    if plan.exists(|node| Ok(node.is::<MaterializedCteExec>()))? {
+        return Ok(
+            "Placement: decided once its common table expressions are evaluated".to_string(),
+        );
+    }
+    let state = planning_state(ctx.state());
+    let plan = explained_group_limits(cluster, plan, &state)?;
+    // Where the query would run, and why, leads: a query the coordinator keeps whole shows
+    // only that, its plan being the one above.
+    let (plan, summary) = match distribute(cluster, plan, state.config())? {
+        Distributed::Placed { plan, summary } => (plan, summary),
+        // A query runs its uncorrelated scalar subqueries first and is placed with their
+        // values (`evaluate_scalar_subqueries`), which explaining does not run: where it then
+        // goes is not known yet.
+        Distributed::Unplaced(_, Some(detail)) if detail.reason == Reason::ScalarSubquery => {
+            return Ok("Placement: decided once its scalar subqueries are evaluated".to_string());
+        }
+        Distributed::Unplaced(why, detail) => {
+            return Ok(match detail {
+                Some(detail) => format!("Placement: coordinator ({}: {detail})", why.label()),
+                None => format!("Placement: coordinator ({})", why.label()),
+            });
+        }
+    };
+    let show_statistics = state.config_options().explain.show_statistics;
+    let registry = planning_statistics_registry(&state);
+    let render = |plan: &dyn ExecutionPlan, one_line: bool| {
+        let display = displayable(plan)
+            .set_show_statistics(show_statistics)
+            .set_statistics_registry(registry.cloned().unwrap_or_default());
+        if one_line {
+            display.one_line().to_string()
+        } else {
+            display.indent(true).to_string()
+        }
+    };
+    let mut text = format!("Placement: {summary}\n");
+    text.push_str(&render(plan.as_ref(), false));
+    plan.apply(|node| {
+        if let Some(gather) = node.downcast_ref::<GatherExec>() {
+            text.push_str("\nStage of ");
+            text.push_str(&render(gather, true));
+            text.push_str(&render(gather.stage().as_ref(), false));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(text)
 }
 
 /// `plan` with the page of rows that it returns cut from a window of them, which the queries of

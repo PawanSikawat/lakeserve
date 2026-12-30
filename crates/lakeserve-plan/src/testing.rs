@@ -17,6 +17,7 @@ use lakeserve_sql_analyzer::parser::parse_one_statement;
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 
 use crate::catalog::SparkCatalogObjectDisplay;
+use crate::collect_logical_plan;
 use crate::config::PlanConfig;
 use crate::error::{PlanError, PlanResult};
 use crate::formatter::SparkPlanFormatter;
@@ -70,7 +71,7 @@ pub(crate) async fn resolve_sql(
 pub(crate) async fn execute_sql(sql: &str, ansi_mode: bool) -> PlanResult<Vec<Vec<ScalarValue>>> {
     let ctx = create_session()?;
     let plan = resolve_sql(&ctx, sql, ansi_mode).await?;
-    let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+    let batches = collect_logical_plan(&ctx, plan).await?;
     let mut rows = vec![];
     for batch in &batches {
         for row in 0..batch.num_rows() {

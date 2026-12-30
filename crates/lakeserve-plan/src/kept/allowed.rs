@@ -42,6 +42,7 @@ pub(super) fn query(plan: &QueryPlan) -> bool {
         QueryNode::SetOperation(spec::SetOperation { left, right, .. }) => {
             query(left) && query(right)
         }
+        QueryNode::UnionAll { inputs } => inputs.iter().all(query),
         QueryNode::Sort {
             input,
             order,

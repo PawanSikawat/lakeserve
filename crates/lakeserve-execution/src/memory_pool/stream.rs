@@ -14,6 +14,7 @@ use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskCo
 use datafusion::physical_plan::{ExecutionPlan, execute_stream, execute_stream_partitioned};
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
+use lakeserve_common_datafusion::nesting::room_to_run;
 use lakeserve_memory::{
     CancelWatch, QueryMemory, Tracked, current, hand_to_caller, in_scope, run_blocking, works_for,
 };
@@ -26,15 +27,21 @@ pub fn query_memory(ctx: &TaskContext) -> Option<Arc<QueryMemory>> {
     ctx.session_config().get_extension::<QueryMemory>()
 }
 
+/// What the query of `ctx` holds, with room on the stack for `plan`: what a query spawns finds
+/// that by its query, so one that is not counted gets something to count with.
+fn memory_to_run(ctx: &TaskContext, plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<QueryMemory>> {
+    let memory = query_memory(ctx).unwrap_or_default();
+    memory.note_stack(room_to_run(plan)?.bytes());
+    Ok(memory)
+}
+
 /// Executes `plan` in `ctx` as [`execute_stream`] does, as the work of `ctx`'s query: what its
 /// operators allocate, and what they spawn, counts toward the query.
 pub fn execute_query(
     plan: Arc<dyn ExecutionPlan>,
     ctx: Arc<TaskContext>,
 ) -> Result<SendableRecordBatchStream> {
-    let Some(memory) = query_memory(&ctx) else {
-        return execute_stream(plan, ctx);
-    };
+    let memory = memory_to_run(&ctx, &plan)?;
     let stream = in_scope(&memory, || execute_stream(plan, ctx))?;
     Ok(Box::pin(QueryStream::new(stream, memory)))
 }
@@ -45,9 +52,7 @@ pub fn execute_query_partitioned(
     plan: Arc<dyn ExecutionPlan>,
     ctx: Arc<TaskContext>,
 ) -> Result<Vec<SendableRecordBatchStream>> {
-    let Some(memory) = query_memory(&ctx) else {
-        return execute_stream_partitioned(plan, ctx);
-    };
+    let memory = memory_to_run(&ctx, &plan)?;
     let streams = in_scope(&memory, || execute_stream_partitioned(plan, ctx))?;
     Ok(streams
         .into_iter()

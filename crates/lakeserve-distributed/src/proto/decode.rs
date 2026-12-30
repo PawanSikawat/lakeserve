@@ -12,6 +12,7 @@ use datafusion_proto::physical_plan::{
     PhysicalProtoConverterExtension,
 };
 use datafusion_proto::protobuf::{PhysicalExprNode, PhysicalPlanNode};
+use lakeserve_common::stack::Room;
 use lakeserve_function::scalar::array::spark_array_aggregate::SparkArrayAggregate;
 use lakeserve_function::scalar::array::spark_array_exists::SparkArrayExists;
 use lakeserve_function::scalar::array::spark_array_filter::SparkArrayFilter;
@@ -40,7 +41,7 @@ pub fn decode_remote_physical_plan(
     // The remote codec decodes data sources directly into `DataSourceExec`.
     // `RemoteDataSourceExec` is only used before encoding to bypass DataFusion's
     // built-in `DataSourceExec` codec.
-    try_decode_physical_plan(ctx, codec, buf)
+    room_to_decode(buf).run(|| try_decode_physical_plan(ctx, codec, buf))
 }
 
 pub fn decode_remote_physical_expr(
@@ -49,7 +50,15 @@ pub fn decode_remote_physical_expr(
     buf: &[u8],
     schema: &Schema,
 ) -> Result<Arc<dyn PhysicalExpr>> {
-    try_decode_physical_expr(ctx, codec, buf, schema)
+    room_to_decode(buf).run(|| try_decode_physical_expr(ctx, codec, buf, schema))
+}
+
+/// The room on the stack to decode `buf`, by its size: each level of a plan takes some bytes of
+/// it. Plans come from the coordinator, which checks how deeply they nest.
+fn room_to_decode(buf: &[u8]) -> Room {
+    const MIN_BYTES_OF_LEVEL: usize = 16;
+    const STACK_PER_LEVEL: usize = 8 * 1024;
+    Room::at_most(buf.len() / MIN_BYTES_OF_LEVEL, STACK_PER_LEVEL)
 }
 
 pub(super) fn try_decode_message<M>(buf: &[u8]) -> Result<M>

@@ -5,10 +5,11 @@ use std::sync::{Arc, Weak};
 use crate::allocator::{exchange_scope, scope};
 use crate::query::QueryMemory;
 
-/// Runs `f` on this thread for `query`: what it allocates and frees counts toward the query.
+/// Runs `f` on this thread for `query`: what it allocates and frees counts toward the query. It
+/// has the stack that the query's work may take: see [`QueryMemory::note_stack`].
 pub fn in_scope<R>(query: &Arc<QueryMemory>, f: impl FnOnce() -> R) -> R {
     let _scope = Scope::enter(Arc::as_ptr(query));
-    f()
+    query.with_stack(f)
 }
 
 /// Runs `f` for no query: what it frees, such as memory a query adopted, counts only toward the

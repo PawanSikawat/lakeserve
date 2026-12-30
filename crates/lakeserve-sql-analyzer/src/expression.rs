@@ -2,6 +2,7 @@ use std::iter::once;
 
 use chrono::{NaiveDate, NaiveTime};
 use lakeserve_common::spec::{self};
+use lakeserve_common::stack::{check_chain, deeper};
 use lakeserve_sql_parser::ast::expression::{
     AtomExpr, BinaryOperator, CaseElse, CaseWhen, DuplicateTreatment, Expr, FilterClause,
     FunctionArgument, FunctionArgumentList, FunctionExpr, GroupingAnalytics, GroupingColumns,
@@ -274,6 +275,42 @@ fn from_ast_frame_bound_value(expr: Expr) -> SqlResult<spec::Expr> {
 }
 
 pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
+    deeper(|| from_ast_nested_expression(expr))
+}
+
+/// The terms of a chain of `AND` or `OR`, as `a`, `b` and `c` of `(a OR b) OR c`, which the parser
+/// builds one level deeper for each term.
+fn from_ast_logical_chain(left: Expr, op: BinaryOperator, right: Expr) -> SqlResult<spec::Expr> {
+    let is_and = matches!(op, BinaryOperator::And(_));
+    let mut reversed = vec![right];
+    let mut left = left;
+    let first = loop {
+        match left {
+            Expr::BinaryOperator(l, BinaryOperator::And(_), r) if is_and => {
+                reversed.push(*r);
+                left = *l;
+            }
+            Expr::BinaryOperator(l, BinaryOperator::Or(_), r) if !is_and => {
+                reversed.push(*r);
+                left = *l;
+            }
+            first => break first,
+        }
+    };
+    check_chain(reversed.len() + 1)?;
+    let terms = once(first)
+        .chain(reversed.into_iter().rev())
+        .map(from_ast_expression)
+        .collect::<SqlResult<Vec<_>>>()?;
+    let operator = if is_and {
+        spec::LogicalOperator::And
+    } else {
+        spec::LogicalOperator::Or
+    };
+    Ok(spec::Expr::logical_chain(operator, terms))
+}
+
+fn from_ast_nested_expression(expr: Expr) -> SqlResult<spec::Expr> {
     match expr {
         Expr::Atom(atom) => from_ast_atom_expression(atom),
         Expr::UnaryOperator(op, expr) => {
@@ -300,6 +337,11 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
                 order_by: None,
             }))
         }
+        Expr::BinaryOperator(
+            left,
+            op @ (BinaryOperator::And(_) | BinaryOperator::Or(_)),
+            right,
+        ) => from_ast_logical_chain(*left, op, *right),
         Expr::BinaryOperator(left, op, right) => {
             let op = from_ast_binary_operator(op)?;
             Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {

@@ -3,7 +3,9 @@ use std::sync::Arc;
 use async_recursion::async_recursion;
 use datafusion::arrow::datatypes::Schema;
 use datafusion_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder};
+use futures::future::BoxFuture;
 use lakeserve_common::spec;
+use lakeserve_common::stack::Deeper;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_logical_plan::remote_checkpoint::RemoteCheckpointRelationNode;
 use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
@@ -64,8 +66,16 @@ impl PlanResolver<'_> {
     /// The resolved plan may contain hidden fields.
     /// If the hidden fields cannot be handled,
     /// [`Self::resolve_query_plan`] should be used instead.
+    fn resolve_query_plan_with_hidden_fields<'a>(
+        &'a self,
+        plan: spec::QueryPlan,
+        state: &'a mut PlanResolverState,
+    ) -> Deeper<BoxFuture<'a, PlanResult<LogicalPlan>>> {
+        Deeper::new(self.resolve_nested_query_plan(plan, state))
+    }
+
     #[async_recursion]
-    async fn resolve_query_plan_with_hidden_fields(
+    async fn resolve_nested_query_plan(
         &self,
         plan: spec::QueryPlan,
         state: &mut PlanResolverState,
@@ -84,6 +94,7 @@ impl PlanResolver<'_> {
             }
             QueryNode::Join(join) => self.resolve_query_join(join, state).await?,
             QueryNode::SetOperation(op) => self.resolve_query_set_operation(op, state).await?,
+            QueryNode::UnionAll { inputs } => self.resolve_query_union_all(inputs, state).await?,
             QueryNode::Sort {
                 input,
                 order,

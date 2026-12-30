@@ -3,8 +3,8 @@
   default: "8388608"
   description: |
     The stack size in bytes for each thread.
-    The default value works well for common cases, but complex queries involving deeply nested expressions or plans
-    may require a larger stack size to avoid stack overflow during query planning.
+    It also sets how deep a statement may nest: one level for each 8 KiB, at least 128 and at most 4,096.
+    A deeper statement fails, as does one that chains more than 8 times as many terms with `AND`, `OR` or `UNION ALL`.
   experimental: false
 
 - key: runtime.latency_slice_us

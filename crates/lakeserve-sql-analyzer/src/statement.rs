@@ -3,6 +3,7 @@ use std::iter::once;
 use either::Either;
 use lakeserve_common::spec;
 use lakeserve_common::spec::QueryPlan;
+use lakeserve_common::stack::deeper;
 use lakeserve_common::utils::datetime::{
     MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_SECOND,
     get_system_timezone,
@@ -113,6 +114,10 @@ fn from_ast_describe_function_name(name: DescribeFunctionName) -> SqlResult<spec
 
 /// Converts a parsed SQL AST statement into a spec plan (either a query or a command).
 pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
+    deeper(|| from_ast_nested_statement(statement))
+}
+
+fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
     match statement {
         Statement::Query(query) => {
             let plan = from_ast_query(query)?;

@@ -6,6 +6,7 @@ pub mod data_type;
 pub mod error;
 pub mod expression;
 pub mod literal;
+mod nesting;
 mod parse_checks;
 pub mod parser;
 pub mod query;

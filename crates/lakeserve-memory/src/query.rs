@@ -27,6 +27,8 @@ pub struct QueryMemory {
     watches: Mutex<Vec<Weak<AtomicWaker>>>,
     /// Whether the query has ended, so that nothing reads what its work still computes.
     ended: AtomicBool,
+    /// The bytes of stack that the query's work may take, or 0 before they are known.
+    stack: AtomicUsize,
     /// What the CPU slots know of the query: see [`slots`](crate::slots).
     slots: Arc<QuerySlots>,
     /// Keeps shared work registered until its last query has ended.
@@ -49,6 +51,7 @@ impl QueryMemory {
             held_when_cancelled: OnceLock::new(),
             watches: Mutex::default(),
             ended: AtomicBool::new(false),
+            stack: AtomicUsize::new(0),
             slots,
             work,
         }
@@ -183,6 +186,22 @@ impl QueryMemory {
         self.held_when_cancelled.get().is_some()
     }
 
+    /// Has the query's work run with at least `bytes` of stack from now on, on whichever thread:
+    /// that of a deep plan recurses through its operators and expressions, and a stack that
+    /// overflows ends the process.
+    pub fn note_stack(&self, bytes: usize) {
+        self.stack.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    /// Runs `f` with the stack that the query's work may take.
+    pub(crate) fn with_stack<R>(&self, f: impl FnOnce() -> R) -> R {
+        match self.stack.load(Ordering::Relaxed) {
+            0 => f(),
+            // Some more than that, so that work of the query within `f` finds as much.
+            bytes => stacker::maybe_grow(bytes, bytes + bytes / 4, f),
+        }
+    }
+
     /// Notes that the query has ended: work of it that still runs may stop where it is.
     pub fn end(&self) {
         self.ended.store(true, Ordering::Relaxed);
@@ -258,6 +277,28 @@ mod tests {
         assert_eq!(second.check(), Ok(()));
         drop(first);
         assert!(Arc::ptr_eq(work.query().slots(), second.slots()));
+    }
+
+    #[test]
+    fn work_of_a_deep_query_finds_the_stack_it_needs_on_any_thread() {
+        fn recurse(levels: usize) -> usize {
+            let frame = std::hint::black_box([1u8; 4 * 1024]);
+            match levels {
+                0 => 0,
+                _ => recurse(levels - 1) + usize::from(frame[levels % frame.len()]),
+            }
+        }
+        // The frames take 16 MiB of a thread that has 256 KiB.
+        let work = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let query = QueryMemory::new();
+                query.note_stack(32 << 20);
+                let tracked = crate::Tracked::new(async { recurse(4000) }, Arc::clone(&query));
+                let polled = futures::executor::block_on(tracked);
+                (polled, crate::run_blocking(&query, || recurse(4000)))
+            });
+        assert!(matches!(work.map(|w| w.join()), Ok(Ok((4000, 4000)))));
     }
 
     #[test]

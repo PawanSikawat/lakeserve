@@ -1,5 +1,6 @@
 use either::Either;
 use lakeserve_common::spec;
+use lakeserve_common::stack::{below, check_chain, deeper};
 use lakeserve_sql_parser::ast::expression::{
     AtomExpr, DuplicateTreatment, Expr, OrderByExpr, UnaryOperator,
 };
@@ -137,6 +138,10 @@ pub fn from_ast_named_expression(expr: NamedExpr) -> SqlResult<spec::Expr> {
 }
 
 pub(crate) fn from_ast_query(query: Query) -> SqlResult<spec::QueryPlan> {
+    deeper(|| from_ast_nested_query(query))
+}
+
+fn from_ast_nested_query(query: Query) -> SqlResult<spec::QueryPlan> {
     let Query {
         with,
         body,
@@ -371,7 +376,11 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
     let tables = from
         .map(|FromClause { from: _, tables }| tables.into_items().collect())
         .unwrap_or_default();
-    let plan = from_ast_tables(tables)?;
+    // The tables are below each lateral view and hint.
+    let hint_count = hints.iter().map(|hint| hint.items.items().count()).sum();
+    let plan = below(lateral_views.len().max(hint_count), || {
+        from_ast_tables(tables)
+    })?;
 
     let condition = r#where.map(
         |WhereClause {
@@ -520,16 +529,54 @@ fn is_hint_parameter(expr: &Expr) -> bool {
 }
 
 fn from_ast_query_body(body: QueryBody) -> SqlResult<spec::QueryPlan> {
-    match body {
-        QueryBody::Term(term) => from_ast_query_term(*term),
-        QueryBody::SetOperation {
-            left,
-            operator,
-            quantifier,
-            right,
-        } => {
-            let left = from_ast_query_body(*left)?;
-            let right = from_ast_query_body(*right)?;
+    // The parser builds a chain of set operations from the left, one level deeper for each.
+    let mut reversed = vec![];
+    let mut body = body;
+    let first = loop {
+        match body {
+            QueryBody::Term(term) => break *term,
+            QueryBody::SetOperation {
+                left,
+                operator,
+                quantifier,
+                right,
+            } => {
+                reversed.push((operator, quantifier, *right));
+                body = *left;
+            }
+        }
+    };
+    check_chain(reversed.len() + 1)?;
+    reversed.reverse();
+    let operations = reversed;
+    let is_union_all = |operator: &SetOperator, quantifier: &Option<SetQuantifier>| {
+        matches!(
+            (operator, quantifier),
+            (SetOperator::Union(_), Some(SetQuantifier::All(_)))
+        )
+    };
+    // The levels that the operations nest: one for each, but for a long run of `UNION ALL`, which
+    // is one operation.
+    let levels = operations
+        .chunk_by(|(o1, q1, _), (o2, q2, _)| is_union_all(o1, q1) && is_union_all(o2, q2))
+        .map(|run| match run.len() < spec::MAX_NESTED_CHAIN {
+            true => run.len(),
+            false => 1,
+        })
+        .sum();
+    let mut operations = operations.into_iter().peekable();
+    below(levels, || {
+        let mut plan = from_ast_query_term(first)?;
+        while let Some((operator, quantifier, right)) = operations.next() {
+            let right = from_ast_query_body(right)?;
+            if is_union_all(&operator, &quantifier) {
+                let mut inputs = vec![plan, right];
+                while let Some((_, _, right)) = operations.next_if(|(o, q, _)| is_union_all(o, q)) {
+                    inputs.push(from_ast_query_body(right)?);
+                }
+                plan = spec::QueryPlan::union_all(inputs);
+                continue;
+            }
             let (is_all, by_name) = match quantifier {
                 Some(SetQuantifier::All(_)) => (true, false),
                 Some(SetQuantifier::Distinct(_)) | None => (false, false),
@@ -542,18 +589,17 @@ fn from_ast_query_body(body: QueryBody) -> SqlResult<spec::QueryPlan> {
                 SetOperator::Except(_) | SetOperator::Minus(_) => spec::SetOpType::Except,
                 SetOperator::Intersect(_) => spec::SetOpType::Intersect,
             };
-            Ok(spec::QueryPlan::new(spec::QueryNode::SetOperation(
-                spec::SetOperation {
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    set_op_type,
-                    is_all,
-                    by_name,
-                    allow_missing_columns: false,
-                },
-            )))
+            plan = spec::QueryPlan::new(spec::QueryNode::SetOperation(spec::SetOperation {
+                left: Box::new(plan),
+                right: Box::new(right),
+                set_op_type,
+                is_all,
+                by_name,
+                allow_missing_columns: false,
+            }));
         }
-    }
+        Ok(plan)
+    })
 }
 
 fn from_ast_query_table(name: ObjectName) -> SqlResult<spec::QueryPlan> {
@@ -621,14 +667,17 @@ fn from_ast_table(
 }
 
 pub fn from_ast_tables(tables: Vec<TableWithJoins>) -> SqlResult<spec::QueryPlan> {
-    let plan = tables
-        .into_iter()
-        .try_fold(None, |plan, table| from_ast_table(plan, table).map(Some))?
-        .unwrap_or_else(|| {
-            spec::QueryPlan::new(spec::QueryNode::Empty {
-                produce_one_row: true,
-            })
-        });
+    // Each table is below the joins with those after it.
+    let plan = below(tables.len(), || {
+        tables
+            .into_iter()
+            .try_fold(None, |plan, table| from_ast_table(plan, table).map(Some))
+    })?
+    .unwrap_or_else(|| {
+        spec::QueryPlan::new(spec::QueryNode::Empty {
+            produce_one_row: true,
+        })
+    });
     Ok(plan)
 }
 
@@ -636,12 +685,25 @@ pub fn from_ast_table_factor_with_joins(
     table: TableFactor,
     joins: Vec<TableJoin>,
 ) -> SqlResult<spec::QueryPlan> {
-    let plan = from_ast_table_factor(table)?;
-    let plan = joins.into_iter().try_fold(plan, query_plan_with_join)?;
-    Ok(plan)
+    below(joins.len(), || {
+        let plan = from_ast_table_factor(table)?;
+        joins.into_iter().try_fold(plan, query_plan_with_join)
+    })
 }
 
 fn from_ast_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan> {
+    let modifiers = match &table {
+        TableFactor::Query { modifiers, .. }
+        | TableFactor::Nested { modifiers, .. }
+        | TableFactor::Identifier { modifiers, .. }
+        | TableFactor::TableFunction { modifiers, .. }
+        | TableFactor::Name { modifiers, .. } => modifiers.len(),
+        TableFactor::Values { .. } | TableFactor::File { .. } => 0,
+    };
+    below(modifiers + 1, || from_ast_nested_table_factor(table))
+}
+
+fn from_ast_nested_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan> {
     match table {
         TableFactor::Name {
             name,

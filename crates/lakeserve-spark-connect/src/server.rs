@@ -6,6 +6,7 @@ use async_stream;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::prelude::SessionContext;
 use futures::stream::BoxStream;
+use lakeserve_common::stack::{Grown, grow};
 use lakeserve_common::storage_credentials::redact_storage_options;
 use lakeserve_common::unsupported::{self, UserCodeKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -26,6 +27,7 @@ use uuid::Uuid;
 use crate::entrypoint::AdmissionControl;
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
 use crate::executor::ExecutorMetadata;
+use crate::grpc::codec::room_for_messages;
 use crate::maintenance::ServerSessions;
 use crate::proto::expression::udf_kind;
 use crate::query_events::{Execution, QueryCounters};
@@ -116,7 +118,8 @@ impl SparkConnectServer {
         work: Option<&Arc<Work>>,
         plan: F,
     ) -> F::Output {
-        let plan = Box::pin(plan);
+        // A plan that the request carries may nest deeply, and is dropped wherever the request ends.
+        let plan = Grown::new(plan);
         if bytes < crate::insert::SMALL_WORK || lakeserve_memory::current().is_some() {
             plan.await
         } else {
@@ -431,7 +434,9 @@ async fn handle_command(
 /// such as the credentials of `CREATE TEMPORARY VIEW ... USING iceberg OPTIONS (...)`, redacted.
 pub(crate) fn debug_redacted(value: &impl std::fmt::Debug) {
     if log_enabled!(Level::Debug) {
-        debug!("{}", redact_storage_options(&format!("{value:?}")));
+        // It may be a message that nests as deeply as any that is decoded.
+        let text = room_for_messages().run(|| format!("{value:?}"));
+        debug!("{}", redact_storage_options(&text));
     }
 }
 
@@ -459,7 +464,7 @@ impl SparkConnectService for SparkConnectServer {
         &self,
         request: Request<ExecutePlanRequest>,
     ) -> Result<Response<Self::ExecutePlanStream>, Status> {
-        self.plan_request(request.get_ref().encoded_len(), async {
+        self.plan_request(grow(|| request.get_ref().encoded_len()), async {
             let timeout = grpc_timeout(request.metadata());
             let request = request.into_inner();
             debug_redacted(&request);
@@ -510,7 +515,7 @@ impl SparkConnectService for SparkConnectServer {
     ) -> Result<Response<AnalyzePlanResponse>, Status> {
         use crate::spark::connect::analyze_plan_response;
 
-        self.plan_request(request.get_ref().encoded_len(), async {
+        self.plan_request(grow(|| request.get_ref().encoded_len()), async {
             let request = request.into_inner();
             debug_redacted(&request);
             let session_id = request.session_id.clone();

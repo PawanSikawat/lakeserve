@@ -5,7 +5,9 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion_common::DFSchemaRef;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{ExprSchemable, WindowFunctionDefinition, expr};
+use futures::future::BoxFuture;
 use lakeserve_common::spec;
+use lakeserve_common::stack::Deeper;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{PlanError, PlanResult};
@@ -99,8 +101,17 @@ impl PlanResolver<'_> {
     /// Dispatches to type-specific resolvers based on the expression variant (e.g., Cast, Literal,
     /// Function). Returns a `NamedExpr` containing the resolved expression and display name(s)
     /// for projection/aliasing.
+    pub(super) fn resolve_named_expression<'a>(
+        &'a self,
+        expr: spec::Expr,
+        schema: &'a DFSchemaRef,
+        state: &'a mut PlanResolverState,
+    ) -> Deeper<BoxFuture<'a, PlanResult<NamedExpr>>> {
+        Deeper::new(self.resolve_nested_expression(expr, schema, state))
+    }
+
     #[async_recursion]
-    pub(super) async fn resolve_named_expression(
+    async fn resolve_nested_expression(
         &self,
         expr: spec::Expr,
         schema: &DFSchemaRef,

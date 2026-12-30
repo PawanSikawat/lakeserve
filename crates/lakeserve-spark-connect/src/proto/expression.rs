@@ -1,4 +1,5 @@
 use lakeserve_common::spec;
+use lakeserve_common::stack::{check_chain, deeper};
 use lakeserve_common::unsupported::{self, UserCodeKind};
 use lakeserve_sql_analyzer::data_type::from_ast_data_type;
 use lakeserve_sql_analyzer::expression::{
@@ -31,240 +32,286 @@ impl TryFrom<Expression> for spec::Expr {
     type Error = SparkError;
 
     fn try_from(expr: Expression) -> SparkResult<spec::Expr> {
-        let Expression {
-            common: _,
-            expr_type,
-        } = expr;
-        let expr_type = expr_type.required("expression type")?;
-        match expr_type {
-            ExprType::Literal(literal) => Ok(spec::Expr::Literal(literal.try_into()?)),
-            ExprType::UnresolvedAttribute(UnresolvedAttribute {
-                unparsed_identifier,
+        deeper(|| nested_expression(expr))
+    }
+}
+
+/// Takes the operands of `expr` out of it, if it is `operator` of two.
+fn take_logical_operands(
+    expr: &mut Expression,
+    operator: spec::LogicalOperator,
+) -> Option<[Expression; 2]> {
+    let Some(ExprType::UnresolvedFunction(function)) = &mut expr.expr_type else {
+        return None;
+    };
+    if spec::LogicalOperator::from_function_name(&function.function_name) != Some(operator)
+        || function.is_distinct
+        || function.is_user_defined_function
+    {
+        return None;
+    }
+    std::mem::take(&mut function.arguments)
+        .try_into()
+        .map_err(|arguments| function.arguments = arguments)
+        .ok()
+}
+
+/// The chain of `operator` whose last operator has these operands, which clients nest one level
+/// deeper for each term: `a`, `b` and `c` of `(a OR b) OR c`.
+fn logical_chain(
+    operands: [Expression; 2],
+    operator: spec::LogicalOperator,
+) -> SparkResult<spec::Expr> {
+    let [mut left, right] = operands;
+    let mut reversed = vec![right];
+    while let Some([next, right]) = take_logical_operands(&mut left, operator) {
+        reversed.push(right);
+        left = next;
+    }
+    check_chain(reversed.len() + 1)?;
+    let terms = std::iter::once(left)
+        .chain(reversed.into_iter().rev())
+        .map(|term| term.try_into())
+        .collect::<SparkResult<Vec<_>>>()?;
+    Ok(spec::Expr::logical_chain(operator, terms))
+}
+
+fn nested_expression(expr: Expression) -> SparkResult<spec::Expr> {
+    let mut expr = expr;
+    for operator in [spec::LogicalOperator::And, spec::LogicalOperator::Or] {
+        if let Some(operands) = take_logical_operands(&mut expr, operator) {
+            return logical_chain(operands, operator);
+        }
+    }
+    let Expression {
+        common: _,
+        expr_type,
+    } = expr;
+    let expr_type = expr_type.required("expression type")?;
+    match expr_type {
+        ExprType::Literal(literal) => Ok(spec::Expr::Literal(literal.try_into()?)),
+        ExprType::UnresolvedAttribute(UnresolvedAttribute {
+            unparsed_identifier,
+            plan_id,
+            is_metadata_column,
+        }) => {
+            // The unparsed identifier such as `a.b` is supposed to be parsed as nested
+            // object names. However, there may be raw identifier such as `array(1)` which
+            // cannot be parsed. Therefore, when parsing fails, we create an object name
+            // containing the single raw identifier.
+            let name = parse_object_name(unparsed_identifier.as_str())
+                .and_then(from_ast_object_name)
+                .unwrap_or_else(|_| spec::ObjectName::from(vec![unparsed_identifier]));
+            Ok(spec::Expr::UnresolvedAttribute {
+                name,
                 plan_id,
-                is_metadata_column,
-            }) => {
-                // The unparsed identifier such as `a.b` is supposed to be parsed as nested
-                // object names. However, there may be raw identifier such as `array(1)` which
-                // cannot be parsed. Therefore, when parsing fails, we create an object name
-                // containing the single raw identifier.
-                let name = parse_object_name(unparsed_identifier.as_str())
-                    .and_then(from_ast_object_name)
-                    .unwrap_or_else(|_| spec::ObjectName::from(vec![unparsed_identifier]));
-                Ok(spec::Expr::UnresolvedAttribute {
-                    name,
-                    plan_id,
-                    is_metadata_column: is_metadata_column.unwrap_or(false),
-                })
-            }
-            ExprType::UnresolvedFunction(UnresolvedFunction {
-                function_name,
+                is_metadata_column: is_metadata_column.unwrap_or(false),
+            })
+        }
+        ExprType::UnresolvedFunction(UnresolvedFunction {
+            function_name,
+            arguments,
+            is_distinct,
+            is_user_defined_function,
+            is_internal,
+        }) => Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+            function_name: spec::ObjectName::bare(function_name),
+            arguments: arguments
+                .into_iter()
+                .map(|x| x.try_into())
+                .collect::<SparkResult<_>>()?,
+            named_arguments: vec![],
+            is_distinct,
+            is_user_defined_function,
+            is_internal,
+            ignore_nulls: None,
+            filter: None,
+            order_by: None,
+        })),
+        ExprType::ExpressionString(ExpressionString { expression }) => {
+            let expr = parse_expression(expression.as_str())
+                .and_then(from_ast_expression)
+                .or_else(|_| {
+                    parse_named_expression(expression.as_str()).and_then(from_ast_named_expression)
+                })?;
+            Ok(expr)
+        }
+        ExprType::UnresolvedStar(UnresolvedStar {
+            unparsed_target,
+            plan_id,
+        }) => {
+            let target = unparsed_target
+                .map(|x| from_ast_qualified_wildcard(parse_qualified_wildcard(x.as_str())?))
+                .transpose()?;
+            Ok(spec::Expr::UnresolvedStar {
+                target,
+                plan_id,
+                wildcard_options: Default::default(),
+            })
+        }
+        ExprType::Alias(alias) => {
+            let Alias {
+                expr,
+                name,
+                metadata,
+            } = *alias;
+            let expr = expr.required("alias expression")?;
+            let metadata = metadata.map(|x| vec![(spec::SPARK_METADATA_JSON_KEY.to_string(), x)]);
+            let name: Vec<spec::Identifier> = name.into_iter().map(|x| x.into()).collect();
+            Ok(spec::Expr::Alias {
+                expr: Box::new((*expr).try_into()?),
+                name,
+                metadata,
+            })
+        }
+        ExprType::Cast(cast) => {
+            let Cast {
+                expr,
+                eval_mode, // TODO: Honor explicit LEGACY and ANSI modes; TRY is `is_try`.
+                cast_to_type,
+            } = *cast;
+            let expr = expr.required("cast expression")?;
+            let cast_to_type = cast_to_type.required("cast type")?;
+            let cast_to_type = match cast_to_type {
+                CastToType::Type(x) => x.try_into()?,
+                CastToType::TypeStr(s) => from_ast_data_type(parse_data_type(s.as_str())?)?,
+            };
+            Ok(spec::Expr::Cast {
+                expr: Box::new((*expr).try_into()?),
+                cast_to_type,
+                rename: false,
+                is_try: matches!(EvalMode::try_from(eval_mode), Ok(EvalMode::Try)),
+            })
+        }
+        ExprType::UnresolvedRegex(UnresolvedRegex { col_name, plan_id }) => {
+            Ok(spec::Expr::UnresolvedRegex { col_name, plan_id })
+        }
+        ExprType::SortOrder(sort_order) => Ok(spec::Expr::SortOrder((*sort_order).try_into()?)),
+        ExprType::LambdaFunction(lambda) => {
+            let LambdaFunction {
+                function,
                 arguments,
-                is_distinct,
-                is_user_defined_function,
-                is_internal,
-            }) => Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::bare(function_name),
+            } = *lambda;
+            let function = function.required("lambda function")?;
+            Ok(spec::Expr::LambdaFunction {
+                function: Box::new((*function).try_into()?),
                 arguments: arguments
                     .into_iter()
                     .map(|x| x.try_into())
                     .collect::<SparkResult<_>>()?,
-                named_arguments: vec![],
-                is_distinct,
-                is_user_defined_function,
-                is_internal,
-                ignore_nulls: None,
-                filter: None,
-                order_by: None,
-            })),
-            ExprType::ExpressionString(ExpressionString { expression }) => {
-                let expr = parse_expression(expression.as_str())
-                    .and_then(from_ast_expression)
-                    .or_else(|_| {
-                        parse_named_expression(expression.as_str())
-                            .and_then(from_ast_named_expression)
-                    })?;
-                Ok(expr)
-            }
-            ExprType::UnresolvedStar(UnresolvedStar {
-                unparsed_target,
-                plan_id,
-            }) => {
-                let target = unparsed_target
-                    .map(|x| from_ast_qualified_wildcard(parse_qualified_wildcard(x.as_str())?))
-                    .transpose()?;
-                Ok(spec::Expr::UnresolvedStar {
-                    target,
-                    plan_id,
-                    wildcard_options: Default::default(),
-                })
-            }
-            ExprType::Alias(alias) => {
-                let Alias {
-                    expr,
-                    name,
-                    metadata,
-                } = *alias;
-                let expr = expr.required("alias expression")?;
-                let metadata =
-                    metadata.map(|x| vec![(spec::SPARK_METADATA_JSON_KEY.to_string(), x)]);
-                let name: Vec<spec::Identifier> = name.into_iter().map(|x| x.into()).collect();
-                Ok(spec::Expr::Alias {
-                    expr: Box::new((*expr).try_into()?),
-                    name,
-                    metadata,
-                })
-            }
-            ExprType::Cast(cast) => {
-                let Cast {
-                    expr,
-                    eval_mode, // TODO: Honor explicit LEGACY and ANSI modes; TRY is `is_try`.
-                    cast_to_type,
-                } = *cast;
-                let expr = expr.required("cast expression")?;
-                let cast_to_type = cast_to_type.required("cast type")?;
-                let cast_to_type = match cast_to_type {
-                    CastToType::Type(x) => x.try_into()?,
-                    CastToType::TypeStr(s) => from_ast_data_type(parse_data_type(s.as_str())?)?,
-                };
-                Ok(spec::Expr::Cast {
-                    expr: Box::new((*expr).try_into()?),
-                    cast_to_type,
-                    rename: false,
-                    is_try: matches!(EvalMode::try_from(eval_mode), Ok(EvalMode::Try)),
-                })
-            }
-            ExprType::UnresolvedRegex(UnresolvedRegex { col_name, plan_id }) => {
-                Ok(spec::Expr::UnresolvedRegex { col_name, plan_id })
-            }
-            ExprType::SortOrder(sort_order) => Ok(spec::Expr::SortOrder((*sort_order).try_into()?)),
-            ExprType::LambdaFunction(lambda) => {
-                let LambdaFunction {
-                    function,
-                    arguments,
-                } = *lambda;
-                let function = function.required("lambda function")?;
-                Ok(spec::Expr::LambdaFunction {
-                    function: Box::new((*function).try_into()?),
-                    arguments: arguments
-                        .into_iter()
-                        .map(|x| x.try_into())
-                        .collect::<SparkResult<_>>()?,
-                })
-            }
-            ExprType::Window(window) => {
-                let Window {
-                    window_function,
-                    partition_spec,
-                    order_spec,
-                    frame_spec,
-                } = *window;
-                let window_function = window_function.required("window function")?;
-                Ok(spec::Expr::Window {
-                    window_function: Box::new((*window_function).try_into()?),
-                    window: spec::Window::Unnamed {
-                        cluster_by: vec![],
-                        partition_by: partition_spec
-                            .into_iter()
-                            .map(|x| x.try_into())
-                            .collect::<SparkResult<_>>()?,
-                        order_by: order_spec
-                            .into_iter()
-                            .map(|x| x.try_into())
-                            .collect::<SparkResult<_>>()?,
-                        frame: frame_spec.map(|x| (*x).try_into()).transpose()?,
-                    },
-                })
-            }
-            ExprType::UnresolvedExtractValue(extract) => {
-                let UnresolvedExtractValue { child, extraction } = *extract;
-                let child = child.required("child")?;
-                let extraction = extraction.required("extraction")?;
-                Ok(spec::Expr::UnresolvedExtractValue {
-                    child: Box::new((*child).try_into()?),
-                    extraction: Box::new((*extraction).try_into()?),
-                })
-            }
-            ExprType::UpdateFields(update) => {
-                let UpdateFields {
-                    struct_expression,
-                    field_name,
-                    value_expression,
-                } = *update;
-                let struct_expression = struct_expression.required("struct expression")?;
-                Ok(spec::Expr::UpdateFields {
-                    struct_expression: Box::new((*struct_expression).try_into()?),
-                    field_name: from_ast_object_name(parse_object_name(field_name.as_str())?)?,
-                    value_expression: value_expression
-                        .map(|x| -> SparkResult<_> { Ok(Box::new((*x).try_into()?)) })
-                        .transpose()?,
-                })
-            }
-            ExprType::UnresolvedNamedLambdaVariable(variable) => Ok(
-                spec::Expr::UnresolvedNamedLambdaVariable(variable.try_into()?),
-            ),
-            ExprType::CommonInlineUserDefinedFunction(function) => {
-                Err(unsupported::user_code(udf_kind(&function)).into())
-            }
-            ExprType::CallFunction(CallFunction {
-                function_name,
-                arguments,
-            }) => {
-                let function_name =
-                    from_ast_object_name(parse_object_name(function_name.as_str())?)?;
-                Ok(spec::Expr::CallFunction {
-                    function_name,
-                    arguments: arguments
-                        .into_iter()
-                        .map(|x| x.try_into())
-                        .collect::<SparkResult<_>>()?,
-                })
-            }
-            ExprType::NamedArgumentExpression(named) => {
-                // Convert named argument (used for Python UDF kwargs)
-                let value = named.value.required("named argument value")?;
-                Ok(spec::Expr::NamedArgument {
-                    key: named.key,
-                    value: Box::new((*value).try_into()?),
-                })
-            }
-            ExprType::MergeAction(_) => Err(SparkError::todo("merge action expression")),
-            ExprType::TypedAggregateExpression(_) => {
-                Err(unsupported::user_code(UserCodeKind::JvmFunction).into())
-            }
-            ExprType::SubqueryExpression(SubqueryExpression {
-                plan_id,
-                subquery_type: raw_subquery_type,
-                in_subquery_values,
-                table_arg_options,
-            }) => {
-                use crate::spark::connect::subquery_expression::SubqueryType;
-                // Only Python UDTFs accept a table argument.
-                if raw_subquery_type == SubqueryType::TableArg as i32 || table_arg_options.is_some()
-                {
-                    return Err(unsupported::user_code(UserCodeKind::PythonTableFunction).into());
-                }
-                let subquery_type = match SubqueryType::try_from(raw_subquery_type) {
-                    Ok(SubqueryType::In) => spec::SubqueryType::In,
-                    Ok(SubqueryType::Scalar) => spec::SubqueryType::Scalar,
-                    Ok(SubqueryType::Exists) => spec::SubqueryType::Exists,
-                    _ => return Err(SparkError::unsupported("unsupported subquery type")),
-                };
-                let in_subquery_values: Vec<spec::Expr> = in_subquery_values
-                    .into_iter()
-                    .map(|e| e.try_into())
-                    .collect::<SparkResult<_>>()?;
-                Ok(spec::Expr::Subquery {
-                    plan_id,
-                    subquery_type,
-                    in_subquery_values,
-                    negated: false,
-                })
-            }
-            ExprType::DirectShufflePartitionId(_) => {
-                Err(SparkError::todo("direct shuffle partition ID expression"))
-            }
-            ExprType::Extension(_) => Err(SparkError::todo("extension expression")),
+            })
         }
+        ExprType::Window(window) => {
+            let Window {
+                window_function,
+                partition_spec,
+                order_spec,
+                frame_spec,
+            } = *window;
+            let window_function = window_function.required("window function")?;
+            Ok(spec::Expr::Window {
+                window_function: Box::new((*window_function).try_into()?),
+                window: spec::Window::Unnamed {
+                    cluster_by: vec![],
+                    partition_by: partition_spec
+                        .into_iter()
+                        .map(|x| x.try_into())
+                        .collect::<SparkResult<_>>()?,
+                    order_by: order_spec
+                        .into_iter()
+                        .map(|x| x.try_into())
+                        .collect::<SparkResult<_>>()?,
+                    frame: frame_spec.map(|x| (*x).try_into()).transpose()?,
+                },
+            })
+        }
+        ExprType::UnresolvedExtractValue(extract) => {
+            let UnresolvedExtractValue { child, extraction } = *extract;
+            let child = child.required("child")?;
+            let extraction = extraction.required("extraction")?;
+            Ok(spec::Expr::UnresolvedExtractValue {
+                child: Box::new((*child).try_into()?),
+                extraction: Box::new((*extraction).try_into()?),
+            })
+        }
+        ExprType::UpdateFields(update) => {
+            let UpdateFields {
+                struct_expression,
+                field_name,
+                value_expression,
+            } = *update;
+            let struct_expression = struct_expression.required("struct expression")?;
+            Ok(spec::Expr::UpdateFields {
+                struct_expression: Box::new((*struct_expression).try_into()?),
+                field_name: from_ast_object_name(parse_object_name(field_name.as_str())?)?,
+                value_expression: value_expression
+                    .map(|x| -> SparkResult<_> { Ok(Box::new((*x).try_into()?)) })
+                    .transpose()?,
+            })
+        }
+        ExprType::UnresolvedNamedLambdaVariable(variable) => Ok(
+            spec::Expr::UnresolvedNamedLambdaVariable(variable.try_into()?),
+        ),
+        ExprType::CommonInlineUserDefinedFunction(function) => {
+            Err(unsupported::user_code(udf_kind(&function)).into())
+        }
+        ExprType::CallFunction(CallFunction {
+            function_name,
+            arguments,
+        }) => {
+            let function_name = from_ast_object_name(parse_object_name(function_name.as_str())?)?;
+            Ok(spec::Expr::CallFunction {
+                function_name,
+                arguments: arguments
+                    .into_iter()
+                    .map(|x| x.try_into())
+                    .collect::<SparkResult<_>>()?,
+            })
+        }
+        ExprType::NamedArgumentExpression(named) => {
+            // Convert named argument (used for Python UDF kwargs)
+            let value = named.value.required("named argument value")?;
+            Ok(spec::Expr::NamedArgument {
+                key: named.key,
+                value: Box::new((*value).try_into()?),
+            })
+        }
+        ExprType::MergeAction(_) => Err(SparkError::todo("merge action expression")),
+        ExprType::TypedAggregateExpression(_) => {
+            Err(unsupported::user_code(UserCodeKind::JvmFunction).into())
+        }
+        ExprType::SubqueryExpression(SubqueryExpression {
+            plan_id,
+            subquery_type: raw_subquery_type,
+            in_subquery_values,
+            table_arg_options,
+        }) => {
+            use crate::spark::connect::subquery_expression::SubqueryType;
+            // Only Python UDTFs accept a table argument.
+            if raw_subquery_type == SubqueryType::TableArg as i32 || table_arg_options.is_some() {
+                return Err(unsupported::user_code(UserCodeKind::PythonTableFunction).into());
+            }
+            let subquery_type = match SubqueryType::try_from(raw_subquery_type) {
+                Ok(SubqueryType::In) => spec::SubqueryType::In,
+                Ok(SubqueryType::Scalar) => spec::SubqueryType::Scalar,
+                Ok(SubqueryType::Exists) => spec::SubqueryType::Exists,
+                _ => return Err(SparkError::unsupported("unsupported subquery type")),
+            };
+            let in_subquery_values: Vec<spec::Expr> = in_subquery_values
+                .into_iter()
+                .map(|e| e.try_into())
+                .collect::<SparkResult<_>>()?;
+            Ok(spec::Expr::Subquery {
+                plan_id,
+                subquery_type,
+                in_subquery_values,
+                negated: false,
+            })
+        }
+        ExprType::DirectShufflePartitionId(_) => {
+            Err(SparkError::todo("direct shuffle partition ID expression"))
+        }
+        ExprType::Extension(_) => Err(SparkError::todo("extension expression")),
     }
 }
 

@@ -5,6 +5,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
+use datafusion::arrow::array::RecordBatch;
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
@@ -12,13 +13,17 @@ use datafusion::prelude::SessionContext;
 use datafusion_common::Result;
 use datafusion_common::display::{PlanType, StringifiedPlan, ToStringifiedPlan};
 use datafusion_expr::LogicalPlan;
+use futures::TryStreamExt;
 use lakeserve_common::spec;
+use lakeserve_common::stack::Room;
 use lakeserve_common_datafusion::history::{
     CardinalityHistory, HistoryScope, PlanMode, Validation, without_history, without_observed_joins,
 };
+use lakeserve_common_datafusion::nesting::room_to_plan;
 use lakeserve_common_datafusion::rename::physical_plan::rename_physical_plan;
 use lakeserve_common_datafusion::session::job::Replan;
 use lakeserve_common_datafusion::session::parallelism::planning_state;
+use lakeserve_execution::memory_pool::execute_query;
 use lakeserve_execution::options::LakeserveOptions;
 
 use crate::config::PlanConfig;
@@ -30,6 +35,8 @@ pub use crate::resolver::plan::NamedPlan;
 
 pub mod catalog;
 pub mod config;
+#[cfg(test)]
+mod deep_statement_tests;
 mod distinct_counts;
 pub mod error;
 pub mod explain;
@@ -47,6 +54,22 @@ mod window_join;
 pub async fn execute_logical_plan(ctx: &SessionContext, plan: LogicalPlan) -> Result<DataFrame> {
     let df = ctx.execute_logical_plan(plan).await?;
     Ok(df)
+}
+
+/// The rows of `plan`, which this process runs, as to resolve the statement that it is a part of.
+pub(crate) async fn collect_logical_plan(
+    ctx: &SessionContext,
+    plan: LogicalPlan,
+) -> Result<Vec<RecordBatch>> {
+    let room = room_to_plan(&plan)?;
+    room.future(async move {
+        let plan = execute_logical_plan(ctx, plan)
+            .await?
+            .create_physical_plan()
+            .await?;
+        execute_query(plan, ctx.task_ctx())?.try_collect().await
+    })
+    .await
 }
 
 /// The physical plan of `plan`.
@@ -113,6 +136,15 @@ pub async fn plan_replannable(ctx: &SessionContext, named: NamedPlan) -> PlanRes
 /// The physical plan of `plan`, as [`resolve_and_execute_plan_replannable`] plans it. A query's
 /// plan is optimized here unless it was kept, and kept if it may be.
 pub async fn plan_statement(ctx: &SessionContext, plan: StatementPlan) -> PlanResult<Replannable> {
+    let room = room_to_plan(plan.logical())?;
+    room.future(plan_statement_in_room(ctx, plan, room)).await
+}
+
+async fn plan_statement_in_room(
+    ctx: &SessionContext,
+    plan: StatementPlan,
+    room: Room,
+) -> PlanResult<Replannable> {
     let Optimized {
         state,
         plan: logical,
@@ -135,10 +167,13 @@ pub async fn plan_statement(ctx: &SessionContext, plan: StatementPlan) -> PlanRe
     });
     let physical = renamed(physical, fields.as_deref())?;
     // A run that failed taught the history, so its plan is made anew.
-    let replan: Replan = Arc::new(move || {
-        let (state, logical, fields) = (state.clone(), logical.clone(), fields.clone());
-        Box::pin(async move { physical_plan(&state, &logical, fields.as_deref(), mode).await })
-    });
+    let replan: Replan =
+        Arc::new(move || {
+            let (state, logical, fields) = (state.clone(), logical.clone(), fields.clone());
+            Box::pin(room.future(async move {
+                physical_plan(&state, &logical, fields.as_deref(), mode).await
+            }))
+        });
     Ok((physical, replan, HistoryScope::of(mode), validation))
 }
 
@@ -303,6 +338,15 @@ async fn resolve_plan(
 /// The physical plan of the resolved plan `named`, and what it was planned from; the plans along
 /// the way are described in `info` if given.
 async fn plan_named(
+    ctx: &SessionContext,
+    named: NamedPlan,
+    info: Option<&mut Vec<StringifiedPlan>>,
+) -> PlanResult<(Arc<dyn ExecutionPlan>, PlannedFrom)> {
+    let room = room_to_plan(&named.plan)?;
+    room.future(plan_named_in_room(ctx, named, info)).await
+}
+
+async fn plan_named_in_room(
     ctx: &SessionContext,
     named: NamedPlan,
     mut info: Option<&mut Vec<StringifiedPlan>>,

@@ -5,7 +5,7 @@ use datafusion_common::DFSchemaRef;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{expand_qualified_wildcard, expand_wildcard};
-use datafusion_expr::{EmptyRelation, Expr, ExprSchemable, LogicalPlan, cast, expr};
+use datafusion_expr::{EmptyRelation, Expr, ExprSchemable, LogicalPlan, and, cast, expr, or};
 use datafusion_functions::core::getfield::GetFieldFunc;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::spec;
@@ -32,6 +32,13 @@ use crate::resolver::expression::predicate::{
 };
 use crate::resolver::state::PlanResolverState;
 
+/// The most terms of a chain of `AND` or `OR` that nest from the left. What evaluates them may
+/// evaluate a term for only the rows that the terms before it left open, if those are few, as
+/// `b <> 0 AND a / b > 1` relies on where division by zero is an error. No engine promises that,
+/// and with one level of nesting for each term, a longer chain did not fit the stack: it is a
+/// balanced tree, in which that holds within each half.
+const MAX_LEFT_DEEP_CHAIN: usize = 512;
+
 impl PlanResolver<'_> {
     pub(super) async fn resolve_expression_function(
         &self,
@@ -39,6 +46,11 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
+        if let Some(operator) = function.as_logical_chain() {
+            return self
+                .resolve_logical_chain(operator, function.arguments, schema, state)
+                .await;
+        }
         let mut scope = state.enter_config_scope();
         let state = scope.state();
         let spec::UnresolvedFunction {
@@ -324,6 +336,65 @@ impl PlanResolver<'_> {
             let function = self.ctx.udaf(name).map_err(|_| error)?;
             Ok(AggFunctionBuilder::default(move || Arc::clone(&function)))
         })
+    }
+
+    /// Resolves a long chain of `AND` or `OR` to what its nested calls resolve to, but for how a
+    /// chain of more than [`MAX_LEFT_DEEP_CHAIN`] terms nests.
+    async fn resolve_logical_chain(
+        &self,
+        operator: spec::LogicalOperator,
+        terms: Vec<spec::Expr>,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<NamedExpr> {
+        let (names, terms) = self
+            .resolve_expressions_and_names(terms, schema, state)
+            .await?;
+        let service = self.ctx.extension::<PlanService>()?;
+        let name = service.plan_formatter().function_to_string(
+            operator.function_name(),
+            names.iter().map(|x| x.as_str()).collect(),
+            false,
+        )?;
+        // As of any built-in function, arguments that are timestamps take the session's time zone.
+        let session_timezone = self.config.session_timezone_label();
+        let mut terms = terms
+            .into_iter()
+            .map(|term| match term.get_type(schema) {
+                Ok(DataType::Timestamp(unit, Some(timezone))) if timezone != session_timezone => {
+                    cast(
+                        term,
+                        DataType::Timestamp(unit, Some(Arc::clone(&session_timezone))),
+                    )
+                }
+                _ => term,
+            })
+            .collect::<Vec<_>>();
+        let join = |left, right| match operator {
+            spec::LogicalOperator::And => and(left, right),
+            spec::LogicalOperator::Or => or(left, right),
+        };
+        let expr = if terms.len() <= MAX_LEFT_DEEP_CHAIN {
+            terms.into_iter().reduce(join)
+        } else {
+            while terms.len() > 1 {
+                let mut rest = terms.into_iter();
+                terms = std::iter::from_fn(|| {
+                    let left = rest.next()?;
+                    Some(match rest.next() {
+                        Some(right) => join(left, right),
+                        None => left,
+                    })
+                })
+                .collect();
+            }
+            terms.pop()
+        };
+        let expr = expr.ok_or_else(|| PlanError::internal("a chain without terms"))?;
+        if let Some(inputs) = &mut state.inputs {
+            inputs.others |= !crate::kept::is_repeatable(&expr)?;
+        }
+        Ok(NamedExpr::new(vec![name], expr))
     }
 
     pub(super) async fn resolve_expression_call_function(

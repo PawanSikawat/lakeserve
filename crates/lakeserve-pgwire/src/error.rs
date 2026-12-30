@@ -46,6 +46,7 @@ pub(crate) mod code {
     pub const DATATYPE_MISMATCH: &str = "42804";
     pub const SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION: &str = "42000";
     pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
+    pub const STATEMENT_TOO_COMPLEX: &str = "54001";
     pub const INSUFFICIENT_RESOURCES: &str = "53000";
     pub const OUT_OF_MEMORY: &str = "53200";
     pub const TOO_MANY_CONNECTIONS: &str = "53300";
@@ -335,6 +336,10 @@ pub(crate) fn sqlstate_of_message(message: &str, class: Option<&str>) -> &'stati
         || lower.contains("remainder by zero")
     {
         code::DIVISION_BY_ZERO
+    } else if lower.contains("the statement nests more than")
+        || lower.contains("the statement chains more than")
+    {
+        code::STATEMENT_TOO_COMPLEX
     } else if lower.contains("is missing value for non-generated column") {
         code::NOT_NULL_VIOLATION
     } else if lower.contains("table or view not found")
@@ -403,6 +408,10 @@ mod tests {
                 code::SYNTAX_ERROR,
             ),
             ("divide by zero", code::DIVISION_BY_ZERO),
+            (
+                "invalid argument: the statement nests more than 1024 levels deep; simplify it",
+                code::STATEMENT_TOO_COMPLEX,
+            ),
             (
                 "Arithmetic overflow: Remainder by zero",
                 code::DIVISION_BY_ZERO,

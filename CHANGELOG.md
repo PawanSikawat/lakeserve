@@ -188,6 +188,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   with prefixes, entities that a `DOCTYPE` declares are read, and expressions that only later
   versions of XPath have are refused.
 
+- One statement that nests deeply or chains many terms can no longer end the server, and with it
+  every query and session on it. A condition of about 490 terms joined by `OR` or `AND`, 380
+  branches of `UNION ALL`, 140 nested subqueries or 640 chained DataFrame operations overflowed a
+  thread's stack. Chains of up to 8,192 terms or branches now run, and a statement may nest 1,024
+  levels deep. The plan of a statement may nest 8,192 operators, with those of the views and
+  `WITH` queries that it reads: about 2,000 temporary views, each of which reads the one before.
+  Past these limits a statement fails with an error that says so. A larger
+  [`runtime.stack_size`](docs/configuration.md#runtime) raises them.
+
+- `EXPLAIN` no longer holds the text of the plan after each step of planning, which only
+  `EXPLAIN CODEGEN` shows: of 1,000 temporary views, each of which reads the one before, that took
+  1 GB.
+
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.

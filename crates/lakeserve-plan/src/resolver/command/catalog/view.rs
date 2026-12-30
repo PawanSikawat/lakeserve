@@ -13,6 +13,7 @@ use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
 use lakeserve_common_datafusion::catalog::TemporaryViewSource;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use crate::error::{PlanError, PlanResult};
@@ -164,6 +165,8 @@ impl PlanResolver<'_> {
             None => (Self::get_field_names(input.schema(), state)?, vec![]),
         };
         let input = rename_logical_plan(input, &fields)?;
+        // A view may read the one before it, so that a session's views nest without end.
+        make_room_to_resolve(&input).await?;
         let manager = self.ctx.extension::<CatalogManager>()?;
         let input: CatalogLogicalPlanId = manager.track_logical_plan(Arc::new(input))?;
         let command = CatalogCommand::CreateTemporaryView {

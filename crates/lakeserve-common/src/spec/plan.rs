@@ -1,3 +1,4 @@
+use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -5,11 +6,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::CommonError;
 use crate::spec::data_type::Schema;
 use crate::spec::expression::{
-    CommonInlineUserDefinedFunction, CommonInlineUserDefinedTableFunction, Expr, ObjectName,
-    SortOrder,
+    CommonInlineUserDefinedFunction, CommonInlineUserDefinedTableFunction, Expr, MAX_NESTED_CHAIN,
+    ObjectName, SortOrder,
 };
 use crate::spec::literal::Literal;
 use crate::spec::{DataType, Identifier, Window};
+use crate::stack::grow;
 
 /// Unresolved logical plan node for Lakeserve.
 /// As a starting point, the definition matches the structure of the `Relation` message
@@ -36,12 +38,40 @@ pub enum Plan {
     Command(CommandPlan),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryPlan {
     #[serde(flatten)]
     pub node: QueryNode,
     pub plan_id: Option<i64>,
+}
+
+// As derived, but on a stack that grows: one level of a statement is several nested nodes.
+
+impl fmt::Debug for QueryPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        grow(|| {
+            f.debug_struct("QueryPlan")
+                .field("node", &self.node)
+                .field("plan_id", &self.plan_id)
+                .finish()
+        })
+    }
+}
+
+impl Clone for QueryPlan {
+    fn clone(&self) -> Self {
+        grow(|| Self {
+            node: self.node.clone(),
+            plan_id: self.plan_id,
+        })
+    }
+}
+
+impl PartialEq for QueryPlan {
+    fn eq(&self, other: &Self) -> bool {
+        grow(|| self.node == other.node && self.plan_id == other.plan_id)
+    }
 }
 
 impl QueryPlan {
@@ -50,6 +80,25 @@ impl QueryPlan {
             node,
             plan_id: None,
         }
+    }
+
+    /// The rows of all `inputs`, which are not empty: `(a UNION ALL b) UNION ALL c`.
+    pub fn union_all(inputs: Vec<QueryPlan>) -> Self {
+        if inputs.len() > MAX_NESTED_CHAIN {
+            return Self::new(QueryNode::UnionAll { inputs });
+        }
+        inputs
+            .into_iter()
+            .reduce(|left, right| {
+                Self::new(QueryNode::SetOperation(SetOperation::union_all(
+                    left, right,
+                )))
+            })
+            .unwrap_or_else(|| {
+                Self::new(QueryNode::Empty {
+                    produce_one_row: false,
+                })
+            })
     }
 }
 
@@ -116,6 +165,11 @@ pub enum QueryNode {
     },
     Join(Join),
     SetOperation(SetOperation),
+    /// The inputs of a long chain of `UNION ALL`, joined from the left as `(a UNION ALL b) UNION
+    /// ALL c`: in a list, as whatever recurses over a statement takes stack for each level.
+    UnionAll {
+        inputs: Vec<QueryPlan>,
+    },
     Sort {
         input: Box<QueryPlan>,
         order: Vec<SortOrder>,
@@ -816,6 +870,20 @@ pub struct SetOperation {
     pub is_all: bool,
     pub by_name: bool,
     pub allow_missing_columns: bool,
+}
+
+impl SetOperation {
+    /// `left UNION ALL right`.
+    pub fn union_all(left: QueryPlan, right: QueryPlan) -> Self {
+        Self {
+            left: Box::new(left),
+            right: Box::new(right),
+            set_op_type: SetOpType::Union,
+            is_all: true,
+            by_name: false,
+            allow_missing_columns: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

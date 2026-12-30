@@ -33,7 +33,7 @@ use lakeserve_spark_connect::spark::connect::execute_plan_response::{
 use lakeserve_spark_connect::spark::connect::{
     ExecutePlanResponse, LocalRelation, Relation, relation,
 };
-use lakeserve_sql_analyzer::parser::parse_one_statement;
+use lakeserve_sql_analyzer::parser::{check_one_statement, parse_one_statement};
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 use log::{debug, info, warn};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -2748,7 +2748,7 @@ impl Connection {
             let translation = translate(query, &literals, &self.database().await?)?;
             // A statement that does not parse fails at Parse, as in PostgreSQL, rather than
             // when it runs.
-            if let Err(error) = parse_one_statement(&translation.sql) {
+            if let Err(error) = check_one_statement(&translation.sql) {
                 return Err(PgError::syntax(error.to_string()));
             }
         }

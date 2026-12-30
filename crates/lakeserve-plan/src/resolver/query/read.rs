@@ -16,6 +16,7 @@ use lakeserve_common::storage_credentials::is_storage_option_key;
 use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
+use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 use lakeserve_common_datafusion::rename::logical_plan::{
     rename_logical_plan, rename_logical_plan_reusing_projection,
 };
@@ -437,6 +438,7 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for temporary views",
                     ));
                 }
+                make_room_to_resolve(plan).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
                 let plan = rename_logical_plan(plan.as_ref().clone(), &names)?;
                 // The stored plan's internal field IDs belong to another resolver

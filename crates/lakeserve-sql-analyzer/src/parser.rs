@@ -5,6 +5,7 @@ use chumsky::input::{Input, MappedInput};
 use chumsky::span::SimpleSpan;
 use chumsky::{Boxed, Parser};
 use lakeserve_common::spec;
+use lakeserve_common::stack::grow;
 use lakeserve_sql_parser::ast::data_type::DataType;
 use lakeserve_sql_parser::ast::expression::{Expr, IntervalLiteral, OrderByExpr};
 use lakeserve_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
@@ -26,6 +27,7 @@ use crate::literal::datetime::{
     create_timestamp_parser,
 };
 use crate::literal::interval::{IntervalValue, parse_unqualified_interval_string};
+use crate::nesting::room_to_parse;
 
 /// The tokens of an input as the parsers read them.
 type Tokens<'a> = MappedInput<
@@ -110,13 +112,16 @@ macro_rules! parse {
                 .as_slice()
                 .map((length..length).into(), map_parser_input)
         };
-        match GRAMMAR.with(|grammar| grammar.get().parse(input()).into_result()) {
-            Ok(output) => Ok(output),
-            Err(_) => $parser::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(&OPTIONS)
-                .parse(input())
-                .into_result()
-                .map_err(SqlError::parser),
-        }
+        let room = room_to_parse(tokens.iter().map(|(token, _)| token))?;
+        room.run(
+            || match GRAMMAR.with(|grammar| grammar.get().parse(input()).into_result()) {
+                Ok(output) => Ok(output),
+                Err(_) => $parser::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(&OPTIONS)
+                    .parse(input())
+                    .into_result()
+                    .map_err(SqlError::parser),
+            },
+        )
     }};
 }
 
@@ -265,12 +270,23 @@ pub fn split_statements(s: &str) -> Vec<ScriptStatement> {
     statements
 }
 
+/// Fails if `s` is not exactly one statement.
+pub fn check_one_statement(s: &str) -> SqlResult<()> {
+    let statement = parse_one_statement(s)?;
+    // It may nest deeply, and dropping it recurses.
+    grow(|| drop(statement));
+    Ok(())
+}
+
 /// Parses a SQL string containing exactly one statement into an AST.
 pub fn parse_one_statement(s: &str) -> SqlResult<Statement> {
     let mut plan = parse_statements(s)?;
     match (plan.pop(), plan.is_empty()) {
         (Some(x), true) => Ok(x),
-        _ => Err(SqlError::invalid("expected one statement")),
+        last => {
+            grow(|| drop((last, plan)));
+            Err(SqlError::invalid("expected one statement"))
+        }
     }
 }
 

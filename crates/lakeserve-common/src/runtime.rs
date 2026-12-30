@@ -15,8 +15,10 @@ pub struct RuntimeManager {
 }
 
 impl RuntimeManager {
-    /// Builds the primary and IO runtimes; fails if either cannot be built.
+    /// Builds the primary and IO runtimes, and sets how deeply statements may nest on their
+    /// threads; fails if either cannot be built.
     pub fn try_new(config: &RuntimeConfig) -> CommonResult<Self> {
+        crate::stack::configure(config.stack_size);
         let primary = runtime_builder(config.interactive_slice_us)
             .thread_stack_size(config.stack_size)
             .enable_all()

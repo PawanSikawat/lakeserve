@@ -1,8 +1,9 @@
 use chumsky::container::OrderedSeq;
+use chumsky::error::LabelError;
 use chumsky::extra::ParserExtra;
-use chumsky::input::{SliceInput, ValueInput};
-use chumsky::prelude::{Input, any, choice, end, just, none_of, recursive};
-use chumsky::{ConfigParser, IterParser, Parser};
+use chumsky::input::{InputRef, SliceInput, ValueInput};
+use chumsky::prelude::{Input, any, choice, custom, end, just, none_of};
+use chumsky::{ConfigParser, DefaultExpected, IterParser, Parser};
 
 use crate::options::ParserOptions;
 use crate::token::{Keyword, Punctuation, StringStyle, Token};
@@ -45,15 +46,34 @@ where
     I: Input<'a, Token = char> + ValueInput<'a> + SliceInput<'a, Slice = &'a str>,
     E: ParserExtra<'a, I> + 'a,
 {
-    recursive(|comment| {
-        any()
-            .and_is(just("/*").or(just("*/")).not())
-            .ignored()
-            .or(comment.ignored())
-            .repeated()
-            .delimited_by(just("/*"), just("*/"))
-            .map_with(|(), e| (Token::MultiLineComment { raw: e.slice() }, e.span()))
-    })
+    // Comments nest. How deeply is counted: recursion over many of them would overflow the stack.
+    just("/*")
+        .ignore_then(custom(|input: &mut InputRef<'a, '_, I, E>| {
+            let mut depth = 1;
+            while depth > 0 {
+                let at = input.cursor();
+                match (input.next(), input.peek()) {
+                    (Some('/'), Some('*')) => {
+                        depth += 1;
+                        input.skip();
+                    }
+                    (Some('*'), Some('/')) => {
+                        depth -= 1;
+                        input.skip();
+                    }
+                    (Some(_), _) => {}
+                    (None, _) => {
+                        return Err(E::Error::expected_found(
+                            ['/', '*'].map(|c| DefaultExpected::Token(c.into())),
+                            None,
+                            input.span_since(&at),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }))
+        .map_with(|(), e| (Token::MultiLineComment { raw: e.slice() }, e.span()))
 }
 
 fn none_escape_text<'a, I, E, D>(delimiter: D) -> impl Parser<'a, I, (), E>
@@ -390,5 +410,37 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn test_comments_nest() {
+        for input in [
+            "/**/",
+            "/*/*/**/*/ */",
+            "/*/ a */",
+            "/***/",
+            "/* '*/",
+            "/* é /*-*/ */",
+        ] {
+            assert!(
+                matches!(
+                    tokens(input).as_deref(),
+                    Some([Token::MultiLineComment { raw }]) if *raw == input
+                ),
+                "{input}"
+            );
+        }
+        for input in ["/*", "/*/", "/* /* */", "*/", "'/* */", "/* */ */"] {
+            let comments = tokens(input).map(|tokens| {
+                let whole =
+                    |t: &&Token| matches!(t, Token::MultiLineComment { raw } if *raw == input);
+                tokens.iter().filter(whole).count()
+            });
+            assert!(matches!(comments, None | Some(0)), "{input}");
+        }
+        let deep = "/*".repeat(100_000) + &"*/".repeat(100_000);
+        assert_eq!(tokens(&deep).map(|tokens| tokens.len()), Some(1));
+        let strings = "'/*', ".repeat(10_000);
+        assert_eq!(tokens(&strings).map(|tokens| tokens.len()), Some(20_000));
     }
 }

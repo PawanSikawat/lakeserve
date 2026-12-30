@@ -9,6 +9,8 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, JoinType, NullEquality, RecursionLimits, TableReference};
 use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, RecursiveQuery, SubqueryAlias, TableScan};
 use lakeserve_common::spec;
+use lakeserve_common::stack::Deeper;
+use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 use lakeserve_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use lakeserve_logical_optimizer::type_coercion::{TypeCoercion, union_by_position};
 
@@ -55,8 +57,7 @@ impl PlanResolver<'_> {
             },
         };
         state.insert_cte_info(self.cte_name(&reference), CteInfo::undefined());
-        self.resolve_recursive_definition(query, &recursion, state)
-            .await
+        Deeper::new(self.resolve_recursive_definition(query, &recursion, state)).await
     }
 
     /// Resolves the definition of `recursion`, with its column names.
@@ -67,7 +68,18 @@ impl PlanResolver<'_> {
         recursion: &Recursion,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let plan = match query.node {
+        let node = match query.node {
+            // The last input of a long chain is its recursive term, as of a short one.
+            spec::QueryNode::UnionAll { mut inputs } => match inputs.pop() {
+                Some(term) => {
+                    let anchor = spec::QueryPlan::union_all(inputs);
+                    spec::QueryNode::SetOperation(spec::SetOperation::union_all(anchor, term))
+                }
+                None => spec::QueryNode::UnionAll { inputs },
+            },
+            node => node,
+        };
+        let plan = match node {
             // A `WITH` clause of the definition itself stands before its anchor.
             spec::QueryNode::WithCtes {
                 input,
@@ -95,7 +107,13 @@ impl PlanResolver<'_> {
                 let term = self.resolve_query_plan(term, state).await?;
                 self.combine_query_set_operation(anchor, term, operator, state)?
             }
-            _ => self.resolve_query_plan(query, state).await?,
+            node => {
+                let query = spec::QueryPlan {
+                    node,
+                    plan_id: query.plan_id,
+                };
+                self.resolve_query_plan(query, state).await?
+            }
         };
         Self::name_recursion_output(plan, recursion, state)
     }
@@ -109,6 +127,8 @@ impl PlanResolver<'_> {
         recursion: &Recursion,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        // What follows recurses over plans that may nest deeper than the statement.
+        make_room_to_resolve(&anchor).await?;
         let config = self.ctx.state();
         let config = config.config_options();
         // The recursive term reads rows of any iteration, so what the anchor tells of its rows
@@ -149,6 +169,7 @@ impl PlanResolver<'_> {
         let table = CteInfo::try_new(table, CteKind::Definition, state)?;
         state.insert_cte_info(self.cte_name(&recursion.reference), table);
         let term = self.resolve_query_plan(term, state).await?;
+        make_room_to_resolve(&term).await?;
 
         if !check_recursive_references(&term, &name)? {
             let plan = self.combine_query_set_operation(anchor, term, operator, state)?;

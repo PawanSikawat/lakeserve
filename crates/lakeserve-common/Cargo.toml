@@ -37,8 +37,11 @@ fastrace = { workspace = true }
 log = { workspace = true }
 libc = { workspace = true }
 pin-project-lite = { workspace = true }
+futures = { workspace = true }
 icu_casemap = { workspace = true }
 regex = { workspace = true }
+recursive = { workspace = true }
+stacker = { workspace = true }
 
 [dev-dependencies]
 figment = { workspace = true, features = ["test"] }

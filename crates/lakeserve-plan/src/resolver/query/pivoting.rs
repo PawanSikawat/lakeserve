@@ -16,6 +16,7 @@ use lakeserve_function::scalar::array::spark_array::SparkArray;
 use lakeserve_function::scalar::explode;
 use lakeserve_function::scalar::struct_function::StructFunction;
 
+use crate::collect_logical_plan;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
@@ -224,7 +225,7 @@ impl PlanResolver<'_> {
             .aggregate(vec![pivot_column.clone()], Vec::<expr::Expr>::new())?
             .limit(0, Some(max_pivot_values.saturating_add(1)))?
             .build()?;
-        let batches = self.ctx.execute_logical_plan(plan).await?.collect().await?;
+        let batches = collect_logical_plan(self.ctx, plan).await?;
         let mut values = Vec::new();
         for batch in &batches {
             let column = batch.column(0);

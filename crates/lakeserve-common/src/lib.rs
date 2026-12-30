@@ -9,6 +9,7 @@ pub mod geoarrow;
 pub mod gold_data;
 pub mod runtime;
 pub mod spec;
+pub mod stack;
 pub mod storage_credentials;
 pub mod telemetry;
 pub mod unsupported;

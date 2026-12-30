@@ -19,6 +19,7 @@ pub mod literal;
 pub mod logical_expr;
 pub mod logical_rewriter;
 pub mod metadata_aggregate;
+pub mod nesting;
 pub mod options;
 pub mod rename;
 pub mod scan;

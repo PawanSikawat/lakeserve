@@ -143,6 +143,11 @@ impl NamedReads {
                 self.plan(&operation.left);
                 self.plan(&operation.right);
             }
+            QueryNode::UnionAll { inputs } => {
+                for input in inputs {
+                    self.plan(input);
+                }
+            }
             QueryNode::Aggregate(aggregate) => {
                 self.plan(&aggregate.input);
                 self.exprs(&aggregate.grouping);

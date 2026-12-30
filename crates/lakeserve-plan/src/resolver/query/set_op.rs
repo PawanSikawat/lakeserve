@@ -9,11 +9,12 @@ use datafusion_common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable, WindowFunctionParams};
 use datafusion_expr::{
-    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, WindowFrame,
-    WindowFunctionDefinition, cast, expr, lit, when,
+    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, Union,
+    WindowFrame, WindowFunctionDefinition, cast, expr, lit, when,
 };
 use datafusion_functions::core::get_field;
 use lakeserve_common::spec;
+use lakeserve_common::stack::check_depth;
 use lakeserve_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use lakeserve_function::scalar::array::spark_array_transform::SparkArrayTransform;
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
@@ -411,6 +412,57 @@ impl PlanResolver<'_> {
             })
             .collect::<PlanResult<Vec<_>>>()?;
         Ok(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
+    }
+
+    /// Resolves a long chain of `UNION ALL` to the union that nested set operations resolve to, but
+    /// that consecutive inputs of the same types are inputs of one union.
+    pub(super) async fn resolve_query_union_all(
+        &self,
+        inputs: Vec<spec::QueryPlan>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let union = |inputs: Vec<Arc<LogicalPlan>>| {
+            Union::try_new_with_loose_types(inputs).map(LogicalPlan::Union)
+        };
+        let same_types = |left: &LogicalPlan, right: &LogicalPlan| {
+            left.schema()
+                .fields()
+                .iter()
+                .map(|f| f.data_type())
+                .eq(right.schema().fields().iter().map(|f| f.data_type()))
+        };
+        // Resolves to one plan at least, as the first input does.
+        let mut open: Vec<Arc<LogicalPlan>> = vec![];
+        let mut levels = 0;
+        for input in inputs {
+            let input = self.resolve_query_plan(input, state).await?;
+            let Some(first) = open.first() else {
+                open.push(Arc::new(input));
+                continue;
+            };
+            for field in first.schema().fields() {
+                state.clear_field_plan_ids(field.name())?;
+            }
+            if same_types(first, &input) {
+                open.push(Arc::new(input));
+                continue;
+            }
+            // Types are found for two inputs at a time, from the left, so that a value is cast
+            // through the same types, as from INT to DOUBLE to STRING.
+            levels += 1;
+            check_depth(levels)?;
+            let left = match open.len() {
+                1 => open.remove(0),
+                _ => Arc::new(union(std::mem::take(&mut open))?),
+            };
+            let (left, right) =
+                self.coerce_set_operation_timestamps(Arc::unwrap_or_clone(left), input)?;
+            open = vec![Arc::new(union(vec![Arc::new(left), Arc::new(right)])?)];
+        }
+        match open.len() {
+            1 => Ok(Arc::unwrap_or_clone(open.remove(0))),
+            _ => Ok(union(open)?),
+        }
     }
 
     /// Rewrite only the temporal conversions that differ from Arrow's cast.

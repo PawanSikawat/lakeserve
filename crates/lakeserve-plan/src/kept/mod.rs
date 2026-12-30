@@ -355,6 +355,14 @@ impl StatementPlan {
         }
     }
 
+    /// The plan as it is, resolved or optimized.
+    pub(crate) fn logical(&self) -> &LogicalPlan {
+        match &self.0 {
+            Made::Now { named, .. } => &named.plan,
+            Made::Before { kept, .. } => &kept.plan,
+        }
+    }
+
     /// The optimized plan, with the names of its fields and the state it is planned in.
     pub(crate) async fn optimize(self, ctx: &SessionContext) -> Result<Optimized> {
         match self.0 {

@@ -4133,6 +4133,7 @@ dependencies = [
  "arrow-schema",
  "fastrace",
  "figment",
+ "futures",
  "glob",
  "half",
  "iana-time-zone",
@@ -4142,11 +4143,13 @@ dependencies = [
  "num-traits",
  "num_enum",
  "pin-project-lite",
+ "recursive",
  "regex",
  "secrecy",
  "serde",
  "serde_json",
  "serde_yaml",
+ "stacker",
  "thiserror",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
@@ -4487,6 +4490,7 @@ dependencies = [
  "loom",
  "proptest",
  "rustfs-mimalloc-sys",
+ "stacker",
  "tokio",
 ]
 
@@ -4858,6 +4862,7 @@ dependencies = [
  "prettyplease 0.3.0",
  "quote",
  "serde",
+ "stacker",
  "syn 3.0.9",
 ]
 

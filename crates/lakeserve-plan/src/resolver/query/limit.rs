@@ -9,6 +9,7 @@ use datafusion_expr::expr::AggregateFunctionParams;
 use datafusion_expr::{Aggregate, Expr, Limit, LogicalPlan, expr, lit};
 use lakeserve_common::spec;
 
+use crate::collect_logical_plan;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
@@ -88,12 +89,7 @@ impl PlanResolver<'_> {
             vec![],
             vec![count_expr],
         )?);
-        let count_batches = self
-            .ctx
-            .execute_logical_plan(count_plan)
-            .await?
-            .collect()
-            .await?;
+        let count_batches = collect_logical_plan(self.ctx, count_plan).await?;
         let count = count_batches[0]
             .column(0)
             .as_primitive::<Int64Type>()

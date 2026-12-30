@@ -7,11 +7,13 @@ use datafusion_expr::{
     LogicalPlan, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, SubqueryAlias,
 };
 use lakeserve_common::spec;
+use lakeserve_common::stack::{AskForRoom, Deeper};
 use lakeserve_common::utils::string::spark_case_folded_name;
+use lakeserve_common_datafusion::nesting::KnownDepths;
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_logical_optimizer::materialized_cte::{self, ReviseMaterializedCtes};
 
-use crate::error::PlanResult;
+use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::query::recursion::Recursion;
 use crate::resolver::state::PlanResolverState;
@@ -210,6 +212,7 @@ impl PlanResolver<'_> {
         let state = scope.state();
         // The CTEs that the query's references read one computation of, in their order.
         let mut materialized = vec![];
+        let mut depths = KnownDepths::default();
         for cte in ctes.into_iter() {
             let reference =
                 self.resolve_table_reference(&spec::ObjectName::bare(cte.name.clone()))?;
@@ -219,10 +222,12 @@ impl PlanResolver<'_> {
             } else {
                 self.resolve_query_plan(cte.query, state).await?
             };
-            let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-                Arc::new(plan),
-                reference.clone(),
-            )?);
+            // Each may read the one before it, so that they nest though the statement does not.
+            let plan = Arc::new(plan);
+            AskForRoom::new(depths.add(&plan)?)
+                .await
+                .map_err(PlanError::from)?;
+            let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(plan, reference.clone())?);
             let mut cte = CteInfo::try_new(plan, CteKind::Definition, state)?;
             if materialize && materialized_cte::worth_materializing(&cte.plan) {
                 let id = MaterializedCteId::next();
@@ -233,8 +238,7 @@ impl PlanResolver<'_> {
         }
         let mut plan = match recursion {
             Some(recursion) => {
-                self.resolve_recursive_definition(input, recursion, state)
-                    .await?
+                Deeper::new(self.resolve_recursive_definition(input, recursion, state)).await?
             }
             None => self.resolve_query_plan(input, state).await?,
         };

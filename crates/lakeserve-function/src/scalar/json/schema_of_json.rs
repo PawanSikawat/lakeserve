@@ -16,6 +16,7 @@ use datafusion_expr::{
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::downcast_arg;
 use datafusion_functions::utils::make_scalar_function;
+use lakeserve_common_datafusion::nesting::deeper;
 
 use crate::scalar::datetime::timestamp_parser::parse_timestamp_string;
 use crate::schema_inference::{InferredType, TypeMerger};
@@ -250,8 +251,8 @@ impl<'a> JsonSchemaParser<'a> {
         self.skip_whitespace();
         match self.chars.peek().copied() {
             None => exec_err!("unexpected end of input when parsing a JSON value"),
-            Some('{') => self.parse_object(),
-            Some('[') => self.parse_array(),
+            Some('{') => deeper(|| self.parse_object()),
+            Some('[') => deeper(|| self.parse_array()),
             Some('"') => {
                 let value = self.parse_string('"')?;
                 Ok(self.infer_string_type(&value))

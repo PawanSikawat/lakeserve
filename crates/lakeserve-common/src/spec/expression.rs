@@ -258,6 +258,88 @@ pub struct UnresolvedFunction {
     pub order_by: Option<Vec<SortOrder>>,
 }
 
+/// The most terms of a chain of one operator that are nested as Spark nests them. The terms of a
+/// longer one are kept in a list, as whatever recurses over a statement takes stack for each level.
+pub const MAX_NESTED_CHAIN: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicalOperator {
+    And,
+    Or,
+}
+
+impl LogicalOperator {
+    /// The operator that the function `name` is.
+    pub fn from_function_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("and") {
+            Some(Self::And)
+        } else if name.eq_ignore_ascii_case("or") {
+            Some(Self::Or)
+        } else {
+            None
+        }
+    }
+
+    pub fn function_name(self) -> &'static str {
+        match self {
+            Self::And => "and",
+            Self::Or => "or",
+        }
+    }
+}
+
+impl UnresolvedFunction {
+    /// A call of a built-in function with positional arguments only.
+    fn built_in(name: &str, arguments: Vec<Expr>) -> Self {
+        Self {
+            function_name: ObjectName::bare(name),
+            arguments,
+            named_arguments: vec![],
+            is_distinct: false,
+            is_user_defined_function: false,
+            is_internal: None,
+            ignore_nulls: None,
+            filter: None,
+            order_by: None,
+        }
+    }
+
+    /// The operator of a chain that [`Expr::logical_chain`] keeps in a list: the arguments `a`,
+    /// `b` and `c` are the terms of `(a OR b) OR c`. No client can write an internal function of
+    /// this name with as many arguments.
+    pub fn as_logical_chain(&self) -> Option<LogicalOperator> {
+        if self.is_internal != Some(true) || self.arguments.len() <= MAX_NESTED_CHAIN {
+            return None;
+        }
+        match self.function_name.parts() {
+            [name] => LogicalOperator::from_function_name(name.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl Expr {
+    /// The terms joined by `operator` from the left, as `(a OR b) OR c`.
+    pub fn logical_chain(operator: LogicalOperator, terms: Vec<Expr>) -> Self {
+        let name = operator.function_name();
+        if terms.len() > MAX_NESTED_CHAIN {
+            return Self::UnresolvedFunction(UnresolvedFunction {
+                is_internal: Some(true),
+                ..UnresolvedFunction::built_in(name, terms)
+            });
+        }
+        terms
+            .into_iter()
+            .reduce(|left, right| {
+                Self::UnresolvedFunction(UnresolvedFunction::built_in(name, vec![left, right]))
+            })
+            // The value of no terms at all.
+            .unwrap_or(Self::Literal(Literal::Boolean {
+                value: Some(operator == LogicalOperator::And),
+            }))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Window {

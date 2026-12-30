@@ -1,5 +1,6 @@
 use lakeserve_common::spec;
 use lakeserve_common::spec::ARROW_DECIMAL128_MAX_PRECISION;
+use lakeserve_common::stack::deeper;
 use lakeserve_sql_parser::ast::data_type::{
     DataType, IntervalDayTimeUnit, IntervalType, IntervalYearMonthUnit, StructField, TimezoneType,
 };
@@ -77,6 +78,10 @@ fn from_ast_time_precision(
 }
 
 pub fn from_ast_data_type(sql_type: DataType) -> SqlResult<spec::DataType> {
+    deeper(|| from_ast_nested_data_type(sql_type))
+}
+
+fn from_ast_nested_data_type(sql_type: DataType) -> SqlResult<spec::DataType> {
     match sql_type {
         DataType::Null(_) | DataType::Void(_) => Ok(spec::DataType::Null),
         DataType::Boolean(_) | DataType::Bool(_) => Ok(spec::DataType::Boolean),

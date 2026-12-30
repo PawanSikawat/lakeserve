@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use lakeserve_common::spec;
 use lakeserve_common::spec::ARROW_DECIMAL128_MAX_PRECISION;
+use lakeserve_common::stack::deeper;
 use lakeserve_sql_analyzer::data_type::from_ast_data_type;
 use lakeserve_sql_analyzer::parser::parse_data_type;
 
@@ -69,222 +70,226 @@ impl TryFrom<DataType> for spec::DataType {
     type Error = SparkError;
 
     fn try_from(data_type: DataType) -> SparkResult<spec::DataType> {
-        use crate::spark::connect::data_type::Kind;
+        deeper(|| nested_data_type(data_type))
+    }
+}
 
-        let DataType { kind } = data_type;
-        let kind = kind.required("data type kind")?;
-        match kind {
-            Kind::Null(_) => Ok(spec::DataType::Null),
-            Kind::Binary(_) => Ok(spec::DataType::ConfiguredBinary),
-            Kind::Boolean(_) => Ok(spec::DataType::Boolean),
-            Kind::Byte(_) => Ok(spec::DataType::Int8),
-            Kind::Short(_) => Ok(spec::DataType::Int16),
-            Kind::Integer(_) => Ok(spec::DataType::Int32),
-            Kind::Long(_) => Ok(spec::DataType::Int64),
-            Kind::Float(_) => Ok(spec::DataType::Float32),
-            Kind::Double(_) => Ok(spec::DataType::Float64),
-            Kind::Decimal(sdt::Decimal {
-                scale,
-                precision,
-                type_variation_reference: _,
-            }) => {
-                let scale = scale
-                    .map(i8::try_from)
-                    .transpose()
-                    .map_err(|_| SparkError::invalid("decimal scale"))?
-                    .unwrap_or(SPARK_DECIMAL_USER_DEFAULT_SCALE);
-                let precision = precision
-                    .map(u8::try_from)
-                    .transpose()
-                    .map_err(|_| SparkError::invalid("decimal precision"))?
-                    .unwrap_or(SPARK_DECIMAL_USER_DEFAULT_PRECISION);
-                if precision > ARROW_DECIMAL128_MAX_PRECISION {
-                    Ok(spec::DataType::Decimal256 { precision, scale })
-                } else {
-                    Ok(spec::DataType::Decimal128 { precision, scale })
-                }
+fn nested_data_type(data_type: DataType) -> SparkResult<spec::DataType> {
+    use crate::spark::connect::data_type::Kind;
+
+    let DataType { kind } = data_type;
+    let kind = kind.required("data type kind")?;
+    match kind {
+        Kind::Null(_) => Ok(spec::DataType::Null),
+        Kind::Binary(_) => Ok(spec::DataType::ConfiguredBinary),
+        Kind::Boolean(_) => Ok(spec::DataType::Boolean),
+        Kind::Byte(_) => Ok(spec::DataType::Int8),
+        Kind::Short(_) => Ok(spec::DataType::Int16),
+        Kind::Integer(_) => Ok(spec::DataType::Int32),
+        Kind::Long(_) => Ok(spec::DataType::Int64),
+        Kind::Float(_) => Ok(spec::DataType::Float32),
+        Kind::Double(_) => Ok(spec::DataType::Float64),
+        Kind::Decimal(sdt::Decimal {
+            scale,
+            precision,
+            type_variation_reference: _,
+        }) => {
+            let scale = scale
+                .map(i8::try_from)
+                .transpose()
+                .map_err(|_| SparkError::invalid("decimal scale"))?
+                .unwrap_or(SPARK_DECIMAL_USER_DEFAULT_SCALE);
+            let precision = precision
+                .map(u8::try_from)
+                .transpose()
+                .map_err(|_| SparkError::invalid("decimal precision"))?
+                .unwrap_or(SPARK_DECIMAL_USER_DEFAULT_PRECISION);
+            if precision > ARROW_DECIMAL128_MAX_PRECISION {
+                Ok(spec::DataType::Decimal256 { precision, scale })
+            } else {
+                Ok(spec::DataType::Decimal128 { precision, scale })
             }
-            Kind::String(_) => Ok(spec::DataType::ConfiguredUtf8 {
-                utf8_type: spec::Utf8Type::Configured,
-            }),
-            Kind::Char(sdt::Char {
-                length,
-                type_variation_reference: _,
-            }) => {
-                let length = length
-                    .try_into()
-                    .map_err(|_| SparkError::invalid("char length"))?;
-                Ok(spec::DataType::ConfiguredUtf8 {
-                    utf8_type: spec::Utf8Type::Char { length },
-                })
-            }
-            Kind::VarChar(sdt::VarChar {
-                length,
-                type_variation_reference: _,
-            }) => {
-                let length = length
-                    .try_into()
-                    .map_err(|_| SparkError::invalid("varchar length"))?;
-                Ok(spec::DataType::ConfiguredUtf8 {
-                    utf8_type: spec::Utf8Type::VarChar { length },
-                })
-            }
-            Kind::Date(_) => Ok(spec::DataType::Date32),
-            Kind::Timestamp(_) => Ok(spec::DataType::Timestamp {
-                time_unit: spec::TimeUnit::Microsecond,
-                timestamp_type: spec::TimestampType::WithLocalTimeZone,
-            }),
-            Kind::TimestampNtz(_) => Ok(spec::DataType::Timestamp {
-                time_unit: spec::TimeUnit::Microsecond,
-                timestamp_type: spec::TimestampType::WithoutTimeZone,
-            }),
-            Kind::CalendarInterval(_) => Ok(spec::DataType::Interval {
-                interval_unit: spec::IntervalUnit::MonthDayNano,
-                start_field: None,
-                end_field: None,
-            }),
-            Kind::YearMonthInterval(sdt::YearMonthInterval {
+        }
+        Kind::String(_) => Ok(spec::DataType::ConfiguredUtf8 {
+            utf8_type: spec::Utf8Type::Configured,
+        }),
+        Kind::Char(sdt::Char {
+            length,
+            type_variation_reference: _,
+        }) => {
+            let length = length
+                .try_into()
+                .map_err(|_| SparkError::invalid("char length"))?;
+            Ok(spec::DataType::ConfiguredUtf8 {
+                utf8_type: spec::Utf8Type::Char { length },
+            })
+        }
+        Kind::VarChar(sdt::VarChar {
+            length,
+            type_variation_reference: _,
+        }) => {
+            let length = length
+                .try_into()
+                .map_err(|_| SparkError::invalid("varchar length"))?;
+            Ok(spec::DataType::ConfiguredUtf8 {
+                utf8_type: spec::Utf8Type::VarChar { length },
+            })
+        }
+        Kind::Date(_) => Ok(spec::DataType::Date32),
+        Kind::Timestamp(_) => Ok(spec::DataType::Timestamp {
+            time_unit: spec::TimeUnit::Microsecond,
+            timestamp_type: spec::TimestampType::WithLocalTimeZone,
+        }),
+        Kind::TimestampNtz(_) => Ok(spec::DataType::Timestamp {
+            time_unit: spec::TimeUnit::Microsecond,
+            timestamp_type: spec::TimestampType::WithoutTimeZone,
+        }),
+        Kind::CalendarInterval(_) => Ok(spec::DataType::Interval {
+            interval_unit: spec::IntervalUnit::MonthDayNano,
+            start_field: None,
+            end_field: None,
+        }),
+        Kind::YearMonthInterval(sdt::YearMonthInterval {
+            start_field,
+            end_field,
+            type_variation_reference: _,
+        }) => {
+            let start_field = start_field
+                .map(spec::YearMonthIntervalField::try_from)
+                .transpose()?
+                .map(spec::IntervalFieldType::from);
+            let end_field = end_field
+                .map(spec::YearMonthIntervalField::try_from)
+                .transpose()?
+                .map(spec::IntervalFieldType::from);
+            let start_field = Some(start_field.unwrap_or(spec::IntervalFieldType::Year));
+            let end_field = Some(end_field.unwrap_or(spec::IntervalFieldType::Month));
+            Ok(spec::DataType::Interval {
+                interval_unit: spec::IntervalUnit::YearMonth,
                 start_field,
                 end_field,
-                type_variation_reference: _,
-            }) => {
-                let start_field = start_field
-                    .map(spec::YearMonthIntervalField::try_from)
-                    .transpose()?
-                    .map(spec::IntervalFieldType::from);
-                let end_field = end_field
-                    .map(spec::YearMonthIntervalField::try_from)
-                    .transpose()?
-                    .map(spec::IntervalFieldType::from);
-                let start_field = Some(start_field.unwrap_or(spec::IntervalFieldType::Year));
-                let end_field = Some(end_field.unwrap_or(spec::IntervalFieldType::Month));
-                Ok(spec::DataType::Interval {
-                    interval_unit: spec::IntervalUnit::YearMonth,
-                    start_field,
-                    end_field,
-                })
-            }
-            Kind::DayTimeInterval(sdt::DayTimeInterval {
+            })
+        }
+        Kind::DayTimeInterval(sdt::DayTimeInterval {
+            start_field,
+            end_field,
+            type_variation_reference: _,
+        }) => {
+            let start_field = start_field
+                .map(spec::DayTimeIntervalField::try_from)
+                .transpose()?
+                .map(spec::IntervalFieldType::from);
+            let end_field = end_field
+                .map(spec::DayTimeIntervalField::try_from)
+                .transpose()?
+                .map(spec::IntervalFieldType::from);
+            let start_field = Some(start_field.unwrap_or(spec::IntervalFieldType::Day));
+            let end_field = Some(end_field.unwrap_or(spec::IntervalFieldType::Second));
+            Ok(spec::DataType::Interval {
+                interval_unit: spec::IntervalUnit::DayTime,
                 start_field,
                 end_field,
+            })
+        }
+        Kind::Array(array) => {
+            let sdt::Array {
+                element_type,
+                contains_null,
                 type_variation_reference: _,
-            }) => {
-                let start_field = start_field
-                    .map(spec::DayTimeIntervalField::try_from)
-                    .transpose()?
-                    .map(spec::IntervalFieldType::from);
-                let end_field = end_field
-                    .map(spec::DayTimeIntervalField::try_from)
-                    .transpose()?
-                    .map(spec::IntervalFieldType::from);
-                let start_field = Some(start_field.unwrap_or(spec::IntervalFieldType::Day));
-                let end_field = Some(end_field.unwrap_or(spec::IntervalFieldType::Second));
-                Ok(spec::DataType::Interval {
-                    interval_unit: spec::IntervalUnit::DayTime,
-                    start_field,
-                    end_field,
-                })
-            }
-            Kind::Array(array) => {
-                let sdt::Array {
-                    element_type,
-                    contains_null,
-                    type_variation_reference: _,
-                } = *array;
-                let element_type = element_type.required("array element type")?;
-                Ok(spec::DataType::List {
-                    data_type: Box::new(spec::DataType::try_from(*element_type)?),
-                    nullable: contains_null,
-                })
-            }
-            Kind::Struct(sdt::Struct {
-                fields,
+            } = *array;
+            let element_type = element_type.required("array element type")?;
+            Ok(spec::DataType::List {
+                data_type: Box::new(spec::DataType::try_from(*element_type)?),
+                nullable: contains_null,
+            })
+        }
+        Kind::Struct(sdt::Struct {
+            fields,
+            type_variation_reference: _,
+        }) => {
+            let fields: Vec<spec::FieldRef> = fields
+                .into_iter()
+                .map(spec::FieldRef::try_from)
+                .collect::<SparkResult<_>>()?;
+            Ok(spec::DataType::Struct {
+                fields: spec::Fields::from(fields),
+            })
+        }
+        Kind::Map(map) => {
+            let sdt::Map {
+                key_type,
+                value_type,
+                value_contains_null,
                 type_variation_reference: _,
-            }) => {
-                let fields: Vec<spec::FieldRef> = fields
-                    .into_iter()
-                    .map(spec::FieldRef::try_from)
-                    .collect::<SparkResult<_>>()?;
-                Ok(spec::DataType::Struct {
-                    fields: spec::Fields::from(fields),
-                })
-            }
-            Kind::Map(map) => {
-                let sdt::Map {
-                    key_type,
-                    value_type,
-                    value_contains_null,
-                    type_variation_reference: _,
-                } = *map;
-                let key_type = key_type.required("map key type")?;
-                let value_type = value_type.required("map value type")?;
-                Ok(spec::DataType::Map {
-                    key_type: Box::new(spec::DataType::try_from(*key_type)?),
-                    value_type: Box::new(spec::DataType::try_from(*value_type)?),
-                    value_type_nullable: value_contains_null,
-                    keys_sorted: false,
-                })
-            }
-            Kind::Variant(_) => Ok(spec::DataType::Variant),
-            Kind::Udt(udt) => {
-                let sdt::Udt {
-                    r#type: _,
-                    jvm_class,
-                    python_class,
-                    serialized_python_class,
-                    sql_type,
-                } = *udt;
-                let sql_type = sql_type.required("UDT sql type")?;
-                Ok(spec::DataType::UserDefined {
-                    jvm_class,
-                    python_class,
-                    serialized_python_class,
-                    sql_type: Box::new(spec::DataType::try_from(*sql_type)?),
-                })
-            }
-            Kind::Geometry(geometry) => {
-                let sdt::Geometry {
-                    srid,
-                    type_variation_reference: _,
-                } = geometry;
-                Ok(spec::DataType::Geometry { srid })
-            }
-            Kind::Geography(geography) => {
-                let sdt::Geography {
-                    srid,
-                    type_variation_reference: _,
-                } = geography;
-                Ok(spec::DataType::Geography {
-                    srid,
-                    algorithm: spec::EdgeInterpolationAlgorithm::Spherical,
-                })
-            }
-            Kind::Unparsed(sdt::Unparsed { data_type_string }) => {
-                Ok(parse_spark_data_type(data_type_string.as_str())?)
-            }
-            Kind::Time(sdt::Time {
-                precision,
+            } = *map;
+            let key_type = key_type.required("map key type")?;
+            let value_type = value_type.required("map value type")?;
+            Ok(spec::DataType::Map {
+                key_type: Box::new(spec::DataType::try_from(*key_type)?),
+                value_type: Box::new(spec::DataType::try_from(*value_type)?),
+                value_type_nullable: value_contains_null,
+                keys_sorted: false,
+            })
+        }
+        Kind::Variant(_) => Ok(spec::DataType::Variant),
+        Kind::Udt(udt) => {
+            let sdt::Udt {
+                r#type: _,
+                jvm_class,
+                python_class,
+                serialized_python_class,
+                sql_type,
+            } = *udt;
+            let sql_type = sql_type.required("UDT sql type")?;
+            Ok(spec::DataType::UserDefined {
+                jvm_class,
+                python_class,
+                serialized_python_class,
+                sql_type: Box::new(spec::DataType::try_from(*sql_type)?),
+            })
+        }
+        Kind::Geometry(geometry) => {
+            let sdt::Geometry {
+                srid,
                 type_variation_reference: _,
-            }) => {
-                let precision = precision.unwrap_or(6); // Default to microsecond if not specified
-                match precision {
-                    0 => Ok(spec::DataType::Time32 {
-                        time_unit: spec::TimeUnit::Second,
-                    }),
-                    3 => Ok(spec::DataType::Time32 {
-                        time_unit: spec::TimeUnit::Millisecond,
-                    }),
-                    6 => Ok(spec::DataType::Time64 {
-                        time_unit: spec::TimeUnit::Microsecond,
-                    }),
-                    9 => Ok(spec::DataType::Time64 {
-                        time_unit: spec::TimeUnit::Nanosecond,
-                    }),
-                    _ => Err(SparkError::invalid(format!(
-                        "unsupported TIME precision: {}. Only 0, 3, 6, and 9 are supported",
-                        precision
-                    ))),
-                }
+            } = geometry;
+            Ok(spec::DataType::Geometry { srid })
+        }
+        Kind::Geography(geography) => {
+            let sdt::Geography {
+                srid,
+                type_variation_reference: _,
+            } = geography;
+            Ok(spec::DataType::Geography {
+                srid,
+                algorithm: spec::EdgeInterpolationAlgorithm::Spherical,
+            })
+        }
+        Kind::Unparsed(sdt::Unparsed { data_type_string }) => {
+            Ok(parse_spark_data_type(data_type_string.as_str())?)
+        }
+        Kind::Time(sdt::Time {
+            precision,
+            type_variation_reference: _,
+        }) => {
+            let precision = precision.unwrap_or(6); // Default to microsecond if not specified
+            match precision {
+                0 => Ok(spec::DataType::Time32 {
+                    time_unit: spec::TimeUnit::Second,
+                }),
+                3 => Ok(spec::DataType::Time32 {
+                    time_unit: spec::TimeUnit::Millisecond,
+                }),
+                6 => Ok(spec::DataType::Time64 {
+                    time_unit: spec::TimeUnit::Microsecond,
+                }),
+                9 => Ok(spec::DataType::Time64 {
+                    time_unit: spec::TimeUnit::Nanosecond,
+                }),
+                _ => Err(SparkError::invalid(format!(
+                    "unsupported TIME precision: {}. Only 0, 3, 6, and 9 are supported",
+                    precision
+                ))),
             }
         }
     }

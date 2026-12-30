@@ -5,6 +5,7 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, Tre
 use datafusion_expr::logical_plan::{Filter, Projection};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, expr_fn};
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -30,6 +31,7 @@ impl PlanResolver<'_> {
             let mut scope = state.enter_query_scope(Arc::clone(schema));
             self.resolve_query_plan(subquery, scope.state()).await?
         };
+        make_room_to_resolve(&plan).await?;
         if let Some(key) = key {
             state.add_aggregate_subquery(key, plan.clone());
         }

@@ -9,7 +9,7 @@ use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::metrics::MetricType;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, displayable, execute_stream};
+use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, displayable};
 use datafusion::prelude::SessionContext;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::display::{PlanType, StringifiedPlan, ToStringifiedPlan};
@@ -20,11 +20,13 @@ use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::fingerprint::plan_fingerprints;
 use lakeserve_common_datafusion::logical_rewriter::LogicalRewriteTrace;
+use lakeserve_common_datafusion::nesting::room_to_plan;
 use lakeserve_common_datafusion::options::reuses;
 use lakeserve_common_datafusion::rename::physical_plan::rename_physical_plan;
 use lakeserve_common_datafusion::session::job::{Analyzed, JobAnalysis, JobService};
 use lakeserve_common_datafusion::session::parallelism::planning_state;
 use lakeserve_common_datafusion::statistics::planning_statistics_registry;
+use lakeserve_execution::memory_pool::execute_query;
 
 use crate::config::PlanConfig;
 use crate::error::{PlanError, PlanResult};
@@ -92,7 +94,43 @@ impl ExplainOptions {
 #[derive(Debug, Clone)]
 pub struct ExplainString {
     pub output: String,
+    /// The plan after each step of planning, for the mode that shows them.
     pub stringified_plans: Vec<StringifiedPlan>,
+}
+
+/// The text of the plan after each step of planning, if it is shown: a plan that nests deeply has
+/// a long text, as many times as there are rules.
+#[derive(Debug, Default)]
+struct Steps {
+    shown: bool,
+    plans: Vec<StringifiedPlan>,
+}
+
+impl Steps {
+    fn new(shown: bool) -> Self {
+        Self {
+            shown,
+            plans: vec![],
+        }
+    }
+
+    fn push(&mut self, plan_type: PlanType, text: impl FnOnce() -> String) {
+        if !self.shown {
+            return;
+        }
+        let mut plan = StringifiedPlan::new(plan_type, text());
+        // Most rules leave the plan as it is.
+        if let Some(last) = self.plans.last()
+            && last.plan == plan.plan
+        {
+            plan.plan = Arc::clone(&last.plan);
+        }
+        self.plans.push(plan);
+    }
+
+    fn push_logical(&mut self, plan_type: PlanType, plan: &LogicalPlan) {
+        self.push(plan_type, || plan.display_indent().to_string());
+    }
 }
 
 struct CollectedPlan {
@@ -103,7 +141,7 @@ struct CollectedPlan {
     optimized_logical: LogicalPlan,
     physical_plan: Option<Arc<dyn ExecutionPlan>>,
     physical_error: Option<String>,
-    stringified: Vec<StringifiedPlan>,
+    steps: Steps,
     /// How the job runner ran the physical plan, for EXPLAIN ANALYZE in a session that reuses
     /// what queries compute.
     analysis: Option<Arc<JobAnalysis>>,
@@ -218,7 +256,7 @@ impl<'a> PhysicalStrings<'a> {
 
 #[derive(Debug, Default)]
 struct PhysicalPlanRecords {
-    plans: Vec<StringifiedPlan>,
+    steps: Steps,
 }
 
 #[derive(Debug)]
@@ -255,21 +293,19 @@ impl PhysicalOptimizerRule for PhysicalPlanObserver {
             let mut records = self.records.lock().map_err(|_| {
                 DataFusionError::Internal("EXPLAIN physical plan recorder is poisoned".into())
             })?;
-            records.plans.push(StringifiedPlan::new(
-                PlanType::InitialPhysicalPlan,
-                display(plan.as_ref(), config.show_statistics, config.show_schema),
-            ));
+            let steps = &mut records.steps;
+            steps.push(PlanType::InitialPhysicalPlan, || {
+                display(plan.as_ref(), config.show_statistics, config.show_schema)
+            });
             if !config.show_statistics {
-                records.plans.push(StringifiedPlan::new(
-                    PlanType::InitialPhysicalPlanWithStats,
-                    display(plan.as_ref(), true, config.show_schema),
-                ));
+                steps.push(PlanType::InitialPhysicalPlanWithStats, || {
+                    display(plan.as_ref(), true, config.show_schema)
+                });
             }
             if !config.show_schema {
-                records.plans.push(StringifiedPlan::new(
-                    PlanType::InitialPhysicalPlanWithSchema,
-                    display(plan.as_ref(), config.show_statistics, true),
-                ));
+                steps.push(PlanType::InitialPhysicalPlanWithSchema, || {
+                    display(plan.as_ref(), config.show_statistics, true)
+                });
             }
             return Ok(plan);
         };
@@ -283,10 +319,9 @@ impl PhysicalOptimizerRule for PhysicalPlanObserver {
         };
         match result {
             Ok(plan) => {
-                records.plans.push(StringifiedPlan::new(
-                    plan_type,
-                    display(plan.as_ref(), config.show_statistics, config.show_schema),
-                ));
+                records.steps.push(plan_type, || {
+                    display(plan.as_ref(), config.show_statistics, config.show_schema)
+                });
                 Ok(plan)
             }
             Err(error) => {
@@ -294,9 +329,7 @@ impl PhysicalOptimizerRule for PhysicalPlanObserver {
                     DataFusionError::Context(_, error) => error.to_string(),
                     error => error.to_string(),
                 };
-                records
-                    .plans
-                    .push(StringifiedPlan::new(plan_type, diagnostic));
+                records.steps.push(plan_type, || diagnostic);
                 Err(error)
             }
         }
@@ -317,11 +350,24 @@ impl PhysicalOptimizerRule for PhysicalPlanObserver {
 
 async fn collect_plan_with(
     ctx: &SessionContext,
+    kind: ExplainKind,
     plan_future: impl Future<Output = PlanResult<(LogicalPlan, Option<Vec<String>>)>>,
 ) -> PlanResult<CollectedPlan> {
     let (plan, fields) = plan_future.await?;
+    let room = room_to_plan(&plan)?;
+    room.future(collect_plan_in_room(ctx, kind, plan, fields))
+        .await
+}
+
+async fn collect_plan_in_room(
+    ctx: &SessionContext,
+    kind: ExplainKind,
+    plan: LogicalPlan,
+    fields: Option<Vec<String>>,
+) -> PlanResult<CollectedPlan> {
     let initial_logical = plan.clone();
-    let mut stringified = vec![initial_logical.to_stringified(PlanType::InitialLogicalPlan)];
+    let mut steps = Steps::new(kind == ExplainKind::Codegen);
+    steps.push_logical(PlanType::InitialLogicalPlan, &initial_logical);
 
     // Planned as the query would be: in the partitions of the processes that run it.
     let session_state = planning_state(ctx.state());
@@ -334,10 +380,10 @@ async fn collect_plan_with(
             let plan_type = PlanType::AnalyzedLogicalPlan {
                 analyzer_name: analyzer.name().to_string(),
             };
-            stringified.push(analyzed_plan.to_stringified(plan_type));
+            steps.push_logical(plan_type, analyzed_plan);
         },
     )?;
-    stringified.push(analyzed_logical.to_stringified(PlanType::FinalAnalyzedLogicalPlan));
+    steps.push_logical(PlanType::FinalAnalyzedLogicalPlan, &analyzed_logical);
 
     let optimized_logical = session_state.optimizer().optimize(
         analyzed_logical.clone(),
@@ -346,11 +392,13 @@ async fn collect_plan_with(
             let plan_type = PlanType::OptimizedLogicalPlan {
                 optimizer_name: optimizer.name().to_string(),
             };
-            stringified.push(optimized_plan.to_stringified(plan_type));
+            steps.push_logical(plan_type, optimized_plan);
         },
     )?;
 
-    let records = Arc::new(Mutex::new(PhysicalPlanRecords::default()));
+    let records = Arc::new(Mutex::new(PhysicalPlanRecords {
+        steps: Steps::new(steps.shown),
+    }));
     let optimizers = std::iter::once(None)
         .chain(
             session_state
@@ -385,6 +433,7 @@ async fn collect_plan_with(
             .map_err(|_| {
                 DataFusionError::Internal("EXPLAIN physical plan recorder is poisoned".into())
             })?
+            .steps
             .plans
             .clear();
         rewrites.clear();
@@ -401,21 +450,18 @@ async fn collect_plan_with(
         let plan_type = PlanType::OptimizedLogicalPlan {
             optimizer_name: rewriter,
         };
-        stringified.push(plan.to_stringified(plan_type));
+        steps.push_logical(plan_type, &plan);
         optimized_logical = plan;
     }
-    stringified.push(optimized_logical.to_stringified(PlanType::FinalLogicalPlan));
-    stringified.extend(records.plans);
+    steps.push_logical(PlanType::FinalLogicalPlan, &optimized_logical);
+    steps.plans.extend(records.steps.plans);
     let mut physical_error = None;
     let mut physical_plan = match result {
         Ok(plan) => Some(plan),
         Err(err) => {
             let err = PlanError::from(err);
             let msg = err.to_string();
-            stringified.push(StringifiedPlan::new(
-                PlanType::PhysicalPlanError,
-                msg.clone(),
-            ));
+            steps.push(PlanType::PhysicalPlanError, || msg.clone());
             physical_error = Some(msg);
             None
         }
@@ -428,10 +474,7 @@ async fn collect_plan_with(
                     Ok(plan) => Some(plan),
                     Err(err) => {
                         let msg = err.to_string();
-                        stringified.push(StringifiedPlan::new(
-                            PlanType::PhysicalPlanError,
-                            msg.clone(),
-                        ));
+                        steps.push(PlanType::PhysicalPlanError, || msg.clone());
                         physical_error = Some(msg);
                         None
                     }
@@ -441,10 +484,9 @@ async fn collect_plan_with(
         };
 
         if let Some(plan) = plan {
-            stringified.push(StringifiedPlan::new(
-                PlanType::FinalPhysicalPlan,
-                displayable(plan.as_ref()).indent(true).to_string(),
-            ));
+            steps.push(PlanType::FinalPhysicalPlan, || {
+                displayable(plan.as_ref()).indent(true).to_string()
+            });
             physical_plan = Some(plan);
         } else {
             physical_plan = None;
@@ -457,7 +499,7 @@ async fn collect_plan_with(
         optimized_logical,
         physical_plan,
         physical_error,
-        stringified,
+        steps,
         analysis: None,
     })
 }
@@ -609,7 +651,7 @@ async fn analyze(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> Result<A
         Ok(service) => service.runner().analyze(ctx, plan).await,
         // A session without a job runner runs its queries in this process.
         Err(_) => {
-            execute_stream(Arc::clone(&plan), ctx.task_ctx())?
+            execute_query(Arc::clone(&plan), ctx.task_ctx())?
                 .try_for_each(|_| futures::future::ready(Ok(())))
                 .await?;
             Ok(Analyzed {
@@ -638,7 +680,7 @@ pub async fn explain_string(
     plan: spec::Plan,
     options: ExplainOptions,
 ) -> PlanResult<ExplainString> {
-    let collected = collect_plan_with(ctx, async {
+    let collected = collect_plan_with(ctx, options.kind, async {
         let resolver = PlanResolver::new(ctx, Arc::clone(&config));
         let NamedPlan { plan, fields } = resolver.resolve_named_plan(plan).await?;
         Ok((plan, fields))
@@ -653,11 +695,20 @@ pub async fn explain_string_from_logical_plan(
     fields: Option<Vec<String>>,
     options: ExplainOptions,
 ) -> PlanResult<ExplainString> {
-    let collected = collect_plan_with(ctx, async move { Ok((plan, fields)) }).await?;
+    let collected = collect_plan_with(ctx, options.kind, async move { Ok((plan, fields)) }).await?;
     explain_from_collected(ctx, collected, options).await
 }
 
 async fn explain_from_collected(
+    ctx: &SessionContext,
+    collected: CollectedPlan,
+    options: ExplainOptions,
+) -> PlanResult<ExplainString> {
+    let room = room_to_plan(&collected.initial_logical)?;
+    room.future(explain_in_room(ctx, collected, options)).await
+}
+
+async fn explain_in_room(
     ctx: &SessionContext,
     mut collected: CollectedPlan,
     options: ExplainOptions,
@@ -683,14 +734,8 @@ async fn explain_from_collected(
         analyzed_elsewhere = analyzed.elsewhere;
     }
 
-    let logical_simple =
-        collected.logical_string(&collected.initial_logical, PlanType::InitialLogicalPlan);
-    let logical_analyzed_schema = collected.logical_string_with_schema(
-        &collected.analyzed_logical,
-        PlanType::FinalAnalyzedLogicalPlan,
-    );
     let logical_optimized =
-        collected.logical_string(&collected.optimized_logical, PlanType::FinalLogicalPlan);
+        || collected.logical_string(&collected.optimized_logical, PlanType::FinalLogicalPlan);
 
     let state = ctx.state();
     let mut physical = PhysicalStrings::new(planning_statistics_registry(&state));
@@ -717,10 +762,20 @@ async fn explain_from_collected(
         }
         ExplainKind::Extended => {
             vec![
-                render_section("Parsed Logical Plan", &logical_simple),
+                render_section(
+                    "Parsed Logical Plan",
+                    &collected
+                        .logical_string(&collected.initial_logical, PlanType::InitialLogicalPlan),
+                ),
                 // prepend schema to make analyzed plan distinct from optimized plan
-                render_section("Analyzed Logical Plan", &logical_analyzed_schema),
-                render_section("Optimized Logical Plan", &logical_optimized),
+                render_section(
+                    "Analyzed Logical Plan",
+                    &collected.logical_string_with_schema(
+                        &collected.analyzed_logical,
+                        PlanType::FinalAnalyzedLogicalPlan,
+                    ),
+                ),
+                render_section("Optimized Logical Plan", &logical_optimized()),
                 render_section(
                     "Physical Plan",
                     if options.analyze {
@@ -739,7 +794,7 @@ async fn explain_from_collected(
                 ),
                 render_section(
                     "Plan Steps",
-                    &render_stringified_plans(&collected.stringified),
+                    &render_stringified_plans(&collected.steps.plans),
                 ),
                 render_section(
                     "Physical Plan",
@@ -753,7 +808,7 @@ async fn explain_from_collected(
         }
         ExplainKind::Cost => {
             vec![
-                render_section("Optimized Logical Plan", &logical_optimized),
+                render_section("Optimized Logical Plan", &logical_optimized()),
                 // TODO: Spark COST mode shows logical plan + stats; we currently return physical +
                 // stats
                 render_section(
@@ -796,7 +851,7 @@ async fn explain_from_collected(
 
     Ok(ExplainString {
         output,
-        stringified_plans: collected.stringified,
+        stringified_plans: collected.steps.plans,
     })
 }
 
@@ -810,6 +865,7 @@ mod tests {
     use datafusion::catalog::Session;
     use datafusion::datasource::{MemTable, provider_as_source};
     use datafusion::execution::context::QueryPlanner;
+    use datafusion::physical_plan::execute_stream;
     use datafusion::physical_plan::execution_plan::InvariantLevel;
     use datafusion::physical_plan::joins::SortMergeJoinExec;
     use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
@@ -1061,7 +1117,7 @@ mod tests {
             )?
             .project(vec![col("l.k").alias("lk"), col("r.k").alias("rk")])?
             .build()?;
-        let collected = collect_plan_with(&context, async {
+        let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
             Ok((logical, Some(vec!["left_key".into(), "right_key".into()])))
         })
         .await?;
@@ -1080,7 +1136,8 @@ mod tests {
         })?;
         assert_eq!(joins, 1);
         let observed = collected
-            .stringified
+            .steps
+            .plans
             .iter()
             .filter_map(|plan| match &plan.plan_type {
                 PlanType::OptimizedPhysicalPlan { optimizer_name } => Some(optimizer_name.as_str()),
@@ -1098,7 +1155,8 @@ mod tests {
         );
         assert_eq!(
             collected
-                .stringified
+                .steps
+                .plans
                 .iter()
                 .filter(|plan| matches!(plan.plan_type, PlanType::FinalPhysicalPlan))
                 .count(),
@@ -1136,13 +1194,16 @@ mod tests {
                             .build(),
                     );
                     let logical = LogicalPlanBuilder::empty(false).build()?;
-                    let collected =
-                        collect_plan_with(&context, async { Ok((logical, None)) }).await?;
+                    let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
+                        Ok((logical, None))
+                    })
+                    .await?;
                     assert!(collected.physical_error.is_none());
                     assert!(collected.physical_plan.is_some());
                     assert_eq!(calls.load(Ordering::SeqCst), usize::from(enable_rule));
                     let physical = collected
-                        .stringified
+                        .steps
+                        .plans
                         .iter()
                         .filter_map(|plan| match plan.plan_type {
                             PlanType::InitialPhysicalPlan => Some("initial"),
@@ -1201,7 +1262,10 @@ mod tests {
                     .build(),
             );
             let logical = LogicalPlanBuilder::empty(false).build()?;
-            let collected = collect_plan_with(&context, async { Ok((logical, None)) }).await?;
+            let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
+                Ok((logical, None))
+            })
+            .await?;
             assert_eq!(failure_calls.load(Ordering::SeqCst), 1);
             assert_eq!(later_calls.load(Ordering::SeqCst), 0);
             assert!(collected.physical_plan.is_none());
@@ -1215,7 +1279,8 @@ mod tests {
             .to_string();
             assert_eq!(collected.physical_error.as_deref(), Some(expected.as_str()));
             let stages = collected
-                .stringified
+                .steps
+                .plans
                 .iter()
                 .filter_map(|plan| match &plan.plan_type {
                     PlanType::OptimizedPhysicalPlan { optimizer_name } => {
@@ -1233,7 +1298,8 @@ mod tests {
             );
             assert!(
                 !collected
-                    .stringified
+                    .steps
+                    .plans
                     .iter()
                     .any(|plan| matches!(plan.plan_type, PlanType::FinalPhysicalPlan))
             );
@@ -1290,10 +1356,14 @@ mod tests {
                 .build(),
         );
         let logical = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]])?.build()?;
-        let collected = collect_plan_with(&context, async { Ok((logical, None)) }).await?;
+        let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
+            Ok((logical, None))
+        })
+        .await?;
         assert!(collected.physical_error.is_none());
         let steps = collected
-            .stringified
+            .steps
+            .plans
             .iter()
             .map(|plan| plan.plan_type.to_string())
             .collect::<Vec<_>>();
@@ -1306,7 +1376,8 @@ mod tests {
             "{steps:?}"
         );
         let final_text = collected
-            .stringified
+            .steps
+            .plans
             .iter()
             .find(|plan| matches!(plan.plan_type, PlanType::FinalLogicalPlan))
             .map(|plan| plan.plan.to_string())

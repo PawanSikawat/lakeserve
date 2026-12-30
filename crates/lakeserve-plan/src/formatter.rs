@@ -456,6 +456,17 @@ impl PlanFormatter for SparkPlanFormatter {
                 let (left, right) = arguments.two()?;
                 Ok(format!("({left} {name} {right})"))
             }
+            "and" | "or" if arguments.len() > 2 => {
+                // A chain, named as the nested calls that it stands for: `((a OR b) OR c)`.
+                let operator = name.to_uppercase();
+                let (first, rest) = arguments.at_least_one()?;
+                let mut result = "(".repeat(rest.len());
+                result.push_str(first);
+                for term in rest {
+                    result.push_str(&format!(" {operator} {term})"));
+                }
+                Ok(result)
+            }
             "and" | "or" => {
                 let (left, right) = arguments.two()?;
                 Ok(format!("({left} {} {right})", name.to_uppercase()))

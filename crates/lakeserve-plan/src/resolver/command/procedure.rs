@@ -16,6 +16,7 @@ use lakeserve_common_datafusion::catalog::{
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
+use lakeserve_common_datafusion::nesting::room_to_plan;
 use lakeserve_source::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use lakeserve_source::lakeprocedure::{
     LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureDataType,
@@ -334,11 +335,13 @@ impl PlanResolver<'_> {
                 .filter(expr)?
                 .build()?;
                 let session = self.ctx.state();
-                let analyzed = session.analyzer().execute_and_check(
-                    plan,
-                    session.config_options().as_ref(),
-                    |_, _| {},
-                )?;
+                let analyzed = room_to_plan(&plan)?.run(|| {
+                    session.analyzer().execute_and_check(
+                        plan,
+                        session.config_options().as_ref(),
+                        |_, _| {},
+                    )
+                })?;
                 // Over a schema with view types, analysis projects the filter's output to
                 // other types.
                 let mut analyzed = &analyzed;

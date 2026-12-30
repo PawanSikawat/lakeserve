@@ -1,4 +1,5 @@
 use datafusion_common::{Result, exec_err};
+use lakeserve_common_datafusion::nesting::deeper;
 
 use super::pattern::{
     DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FieldStyle, FractionField,
@@ -66,12 +67,8 @@ fn parse_items(
             '[' => {
                 flush_literal(&mut items, &mut literal);
                 *position += 1;
-                items.push(DateTimeItem::Optional(parse_items(
-                    chars,
-                    position,
-                    true,
-                    pattern_use,
-                )?));
+                let section = deeper(|| parse_items(chars, position, true, pattern_use))?;
+                items.push(DateTimeItem::Optional(section));
             }
             ']' => {
                 if optional {
