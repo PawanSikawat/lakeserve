@@ -36,6 +36,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   null counts in its files' footers. Set `optimizer.enable_single_distinct_to_group_by
   = false` to disable the rewrite.
 
+- `int(x)`, `string(x)`, `timestamp(x)` and the other functions named after a type convert as `CAST`
+  does, as in Spark. `bigint` and `double` of a TIMESTAMP are seconds, not microseconds. `timestamp`
+  returns a TIMESTAMP, and takes a number as seconds. `string` writes a DOUBLE, an array, a map and a
+  struct as `CAST` writes them. `date` of a number is refused. The column is named after the argument,
+  `x` and not `int(x)`, so that a query which refers to the old name needs an alias.
+
+- An interval of days, hours or minutes that is cast to an integer or a DECIMAL is a number of those,
+  as in Spark. `CAST(INTERVAL '26' HOUR AS INT)` is 26, and was 93600, the seconds.
+
 - [Adaptive inserts](docs/ingest.md#writing-files-before-publishing) are on by
   default. Repeated bursts can commit sooner. Two full writers can share a
   snapshot when observed file sizes and publication costs justify it. This can
@@ -421,6 +430,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `weekday` returned -1 on Sundays, which are 6. `extract` and `date_part` of `dow` and `dayofweek`
   counted from Sunday as 0 and now count from 1, as `dayofweek()` and Spark do. They also take
   `dow_iso`, `dayofweek_iso` and `yearofweek`. PostgreSQL clients still get their `dow` from 0.
+
+- A DECIMAL can be cast to BOOLEAN, and a BOOLEAN to DECIMAL.
 
 - `rint` rounds a tie to the even neighbour: `rint(2.5)` is 2. It returned 3.
 
