@@ -4883,6 +4883,7 @@ dependencies = [
  "quick_cache",
  "rustix",
  "serde",
+ "simdutf8",
  "tempfile",
  "tokio",
  "twox-hash",
