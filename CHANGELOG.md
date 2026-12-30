@@ -170,6 +170,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `xpath` and the functions like it evaluate XPath 1.0 on documents without namespaces, as Spark
+  does, where they evaluated XPath 3.1. `xpath_string(xml, 'a/b')` failed for a document with
+  several `b`, and returns the first. Names now match elements of a document with an `xmlns` or
+  with prefixes, entities that a `DOCTYPE` declares are read, and expressions that only later
+  versions of XPath have are refused.
+
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
@@ -600,6 +606,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster
+
+- `xpath` and the functions like it take an eighth of the CPU time for small documents, and a tenth
+  to a fifth for one of 4 MB, with about half of the memory. They read a document in one pass.
 
 - Phrase searches on a [text index](docs/iceberg.md#text-indexes) whose words are about equally
   common read the positions of the words faster. The position reader added up the counts of up
