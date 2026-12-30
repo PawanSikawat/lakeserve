@@ -170,6 +170,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
+  BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
+
+- `mode` accepts BINARY and year-month interval values.
+
+- `coalesce`, `nvl`, `nvl2`, `VALUES`, the default of `lag` and `lead`, `concat`, `map_concat`,
+  `array_append`, `array_prepend`, `array_insert`, `array_remove`, `array_union`,
+  `array_except`, `array_intersect` and `arrays_overlap` accept structs whose field names differ
+  in case only. The result has the names of the first.
+
+- `array_remove` failed for an array of structs.
+
 - `xpath` and the functions like it evaluate XPath 1.0 on documents without namespaces, as Spark
   does, where they evaluated XPath 3.1. `xpath_string(xml, 'a/b')` failed for a document with
   several `b`, and returns the first. Names now match elements of a document with an `xmlns` or
@@ -610,6 +622,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster
+
+- `last(x) IGNORE NULLS` over a window whose frames grow with each row takes 40% of the CPU time
+  that it took, for partitions of 5,000 rows. It looks for the value from the end of the frame.
 
 - `xpath` and the functions like it take an eighth of the CPU time for small documents, and a tenth
   to a fifth for one of 4 MB, with about half of the memory. They read a document in one pass.
