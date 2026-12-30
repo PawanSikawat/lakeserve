@@ -266,6 +266,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `from_csv` accepts a string column of an Iceberg table. It failed unless the column was cast to
   `STRING`.
 
+- A query that the server cancels for want of memory stops at once, and frees what it holds. One
+  that could spill might go on writing spill files instead, for minutes.
 - A server or worker on a node with little memory (under about 7 GiB) no longer cancels a query as
   it starts to spill, to run it again alone. Queries that spill fill the memory budget first,
   which was also the hard limit there. See [memory](docs/capacity.md#memory).
