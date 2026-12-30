@@ -662,6 +662,96 @@ async fn residual_limit_can_keep_reading_past_a_full_file_of_rejected_hits() -> 
     Ok(())
 }
 
+/// Four files of four rows with ids 0 to 15, the first with "x" in every row and the others in
+/// every second one. Runs `trace_id = 'x' AND id > after LIMIT 1` after dropping the indexes of
+/// `lost` files between planning and execution. Returns the ids, the files looked up late, and
+/// those whose late lookup fell back to the filter.
+async fn late_lookups(after: i32, lost: &[usize]) -> Result<(Vec<i32>, usize, usize)> {
+    let mut scan = traces()?.with_streamed_files(false);
+    let mut config = SessionConfig::new().with_target_partitions(4);
+    config.options_mut().execution.parquet.pushdown_filters = true;
+    let context = SessionContext::new_with_config(with_metadata_cache(config));
+    let values = |file: usize| match file {
+        0 => [Some("x"); 4],
+        _ => [Some("x"), Some("y"), Some("x"), Some("y")],
+    };
+    let records = (0..4)
+        .map(|i| trace_file(&scan, &name(i), &values(i), 4 * i as i32))
+        .collect::<Result<Vec<_>>>()?;
+    let files = records.iter().map(|(file, _)| file.clone()).collect();
+    let store = commit_data_files(
+        &mut scan,
+        &context,
+        PartitionSpec::unpartitioned_spec(),
+        files,
+    )
+    .await?;
+    let mut indexes = vec![];
+    for (i, (file, bytes)) in records.into_iter().enumerate() {
+        store
+            .prefixed
+            .put(&Path::from(file.file_path()), bytes.into())
+            .await?;
+        put_index(&store, &file, &values(i)).await?;
+        let path = store.resolve_to_absolute_path(file.file_path())?;
+        indexes.extend(sidecar_path(&path));
+    }
+    let state = context.state();
+    let filter = col("trace_id").eq(lit("x")).and(col("id").gt(lit(after)));
+    let mut plan = scan
+        .create_physical_plan(&state, Some(&vec![0]), &[filter], Some(1), None)
+        .await?;
+    // A stream plans files ahead unless the scan itself has the limit, as the optimizer gives it.
+    for rule in state.physical_optimizers() {
+        plan = rule.optimize(plan, state.config_options())?;
+    }
+    for &file in lost {
+        store.base.delete(&indexes[file]).await?;
+    }
+    let batches = collect(Arc::clone(&plan), state.task_ctx()).await?;
+    let ids = batches
+        .iter()
+        .filter_map(|batch| batch.column(0).as_any().downcast_ref::<Int32Array>())
+        .flat_map(|ids| ids.values().iter().copied())
+        .collect();
+    let (mut late, mut fallback) = (0, 0);
+    plan.apply(|node| {
+        if let Some(metrics) = node.metrics() {
+            let count = |name| {
+                metrics
+                    .sum_by_name(name)
+                    .map_or(0, |value| value.as_usize())
+            };
+            late += count("equality_index_files_late");
+            fallback += count("equality_index_files_fallback");
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok((ids, late, fallback))
+}
+
+#[tokio::test]
+async fn a_small_limit_looks_up_later_files_only_as_the_scan_opens_them() -> Result<()> {
+    assert_eq!(late_lookups(2, &[]).await?, (vec![3], 0, 0));
+    // Once a file falls short, the stream may open several of the others at once.
+    for (after, rows) in [(5, vec![6]), (12, vec![14]), (14, vec![])] {
+        let (ids, late, fallback) = late_lookups(after, &[]).await?;
+        assert_eq!((ids, fallback), (rows, 0));
+        assert!((1..=3).contains(&late));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_lookup_without_its_index_applies_the_whole_filter() -> Result<()> {
+    // Rows 5 and 13 pass the filter that the scan has left, but hold "y".
+    for (after, lost, row) in [(4, vec![1], 6), (12, vec![1, 3], 14)] {
+        let (ids, _, fallback) = late_lookups(after, &lost).await?;
+        assert_eq!((ids, fallback), (vec![row], lost.len()));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn ordered_limit_skips_only_files_strictly_beyond_proven_matches() -> Result<()> {
     for config in [SessionConfig::new(), mesh_session()] {
