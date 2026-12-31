@@ -784,6 +784,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- The first query over a table on a local disk takes less time on a server with many cores. Its
+  scan reads each row group in many small parts at once, and a volume that serves a limited number
+  of reads a second, such as a general-purpose EBS volume, was busy with them long before its
+  bandwidth was. A part now asks the disk for the megabyte around its pages, which the other parts
+  read next, and small reads that wait for the disk are asked for together.
+
+- The first query over files on a local disk on Linux reads only what it needs. The kernel took a
+  long read for the start of a sequential one and read on past its end, about half a megabyte for
+  each range on a disk that serves 256 KiB at once, and more on one that serves larger requests.
+
 - On a cluster, workers spend less time on the strings they send each other. They check whether
   a batch's strings are valid UTF-8 once for all of them rather than one by one, and with SIMD
   instructions, which matters most for text that is not ASCII. On two workers, ClickBench queries
