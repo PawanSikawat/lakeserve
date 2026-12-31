@@ -789,6 +789,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a single server, a query that ran before takes the plans kept of it whatever number of other
+  queries runs. The server used to plan it again, twice, for each number of cores that these left
+  it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
+  distinct values are counted, are still kept for each.
+
 - The first query over a table on a local disk takes less time on a server with many cores. Its
   scan reads each row group in many small parts at once, and a volume that serves a limited number
   of reads a second, such as a general-purpose EBS volume, was busy with them long before its
@@ -808,10 +813,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   logical optimizer's rules for each, and records it without waiting for another task.
 
 - Queries of wide tables start sooner, also those that read few of the columns. A lookup that
-  returns whole rows takes a third less time on a table of 400 columns, a fifth less on one of 200
-  and a tenth less on one of 50 to 100, when the server has not run the same query before. How the
-  columns of a table's files decode is worked out once for a scan instead of for each part of a
-  file, and columns are found by their names without comparing all of them.
+  returns whole rows takes 28% less time on a table of 400 columns, 18% less on one of 200 and a
+  tenth less on one of 50 to 100, when the server has not run the same query before. How the columns
+  of a table's files decode is worked out once for a scan instead of for each part of a file, and
+  columns are found by their names without comparing all of them.
 
 - Sorts of more than 256 MiB a partition in memory merge at most about 256 sorted parts at once.
   They made one of each MiB before, so that the merge waited for memory with thousands of them. On
