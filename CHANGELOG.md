@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- [Table maintenance](docs/maintenance.md#when-it-looks-at-a-table) first looks at its tables 60
+  seconds after a server starts, so that a compaction does not compete with the first queries. A
+  table whose small files slow or refuse inserts is still looked at sooner. Set
+  `maintenance.startup_delay_secs` to `0` for the old behaviour.
+
 - A `LIMIT` without `ORDER BY` over groups, such as `SELECT k, count(*) FROM t GROUP BY k LIMIT 10`,
   mostly returns the same groups when it runs again on a server with 32 or more cores. It took
   those of whichever thread was fastest, so that every run read other rows from storage. Which
