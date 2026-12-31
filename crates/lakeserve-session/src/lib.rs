@@ -64,6 +64,8 @@ mod tests {
     mod materialize_index;
     mod merge_on_read;
     mod metadata_cleanup;
+    mod overlay;
+
     mod modes;
     mod pivoting;
     mod plan_approval;

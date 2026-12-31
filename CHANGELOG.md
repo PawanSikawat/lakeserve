@@ -354,6 +354,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
 
+- `overlay` takes a position of 0 or less, as in `overlay('Spark SQL' PLACING '_' FROM -3)`, which
+  counts from the end as `substring` does, and ignores any negative length. It returned other text or
+  failed.
+
 - `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_mod` accept every pair of operands
   that Spark does and return its types. Except for DOUBLE in `try_divide` and DECIMAL in `try_mod`,
   they failed for both types, for most pairs of different types and for strings. They return NULL
