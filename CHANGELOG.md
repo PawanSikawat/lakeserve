@@ -18,6 +18,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   those of whichever thread was fastest, so that every run read other rows from storage. Which
   groups it returns is still not defined.
 
+- A server that uses huge pages for all its memory, as one with 48 GiB or more does by default,
+  returns their free parts to the operating system too once it runs short, not only whole huge
+  pages. What was left could stay resident, and count against queries, until more was freed beside
+  it.
+
+- A query that lacks memory while the server returns freed memory for another is no longer refused
+  what is still on its way back, and no longer slows that return.
+
 - A query that frees much of its memory and allocates again, such as a large aggregation that
   makes room, is no longer refused memory for what its threads have freed but not yet handed back.
   Such queries used to spill although the memory was free.
