@@ -367,6 +367,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `substr`, `repeat` and other functions of numbers take strings too. `+x`, `median` and `percentile`
   of a string are a DOUBLE and not the string.
 
+- `sentences` keeps together what Java keeps together: `3.14`, `1,000`, `e-mail`, `don't` and
+  `10%` are words, and a period ends a sentence only if what follows looks like the start of another,
+  so that `U.S.A. now` is in one sentence.
+
 - `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
   or another expression as their default.
 
