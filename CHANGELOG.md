@@ -281,6 +281,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
 
+- On a server without a disk for its block cache, a join could hang when it read several hundred
+  small pieces of its files at a time. Reads that waited for the other side of the join kept that
+  side from reading.
+
 - Workers take the footers of plain Parquet files from the coordinator too, as they do those of
   Iceberg tables. The coordinator kept them as data, where workers did not find them, so that each
   worker asked it in vain and then read them from storage again.
