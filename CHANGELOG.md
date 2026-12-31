@@ -350,6 +350,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
+- A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
+  `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
+
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
