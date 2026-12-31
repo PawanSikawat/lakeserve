@@ -784,6 +784,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A request to `POST /v1/query` that names no `session` costs less: the server makes its session
+  from parts that all sessions share, rather than deriving Spark's defaults and building the
+  logical optimizer's rules for each, and records it without waiting for another task.
+
 - Queries of wide tables start sooner, also those that read few of the columns. A lookup that
   returns whole rows takes a third less time on a table of 400 columns, a fifth less on one of 200
   and a tenth less on one of 50 to 100, when the server has not run the same query before. How the
