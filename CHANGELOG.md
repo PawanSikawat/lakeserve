@@ -706,6 +706,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
   keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
   by that key. It is off by default.
+- The table function `sql_keywords()` lists the keywords of the SQL dialect.
+
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See
