@@ -807,6 +807,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
   distinct values are counted, are still kept for each.
 
+- A query of one small Iceberg table that neither groups nor sorts it, such as a lookup by key, is
+  planned without running its filter first. Planning does that to estimate joins and groups, which
+  such a query has none of. Nor does it read column values or statistics files for estimates.
+
 - The first query over a table on a local disk takes less time on a server with many cores. Its
   scan reads each row group in many small parts at once, and a volume that serves a limited number
   of reads a second, such as a general-purpose EBS volume, was busy with them long before its
