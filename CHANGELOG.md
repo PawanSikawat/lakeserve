@@ -36,6 +36,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   makes room, is no longer refused memory for what its threads have freed but not yet handed back.
   Such queries used to spill although the memory was free.
 
+- The difference of two dates is an `INTERVAL DAY` rather than a `BIGINT`, as in Spark: `string(DATE
+  '2020-01-03' - DATE '2020-01-01')` is `INTERVAL '2' DAY` and was `2`. `CAST(... AS INT)` and
+  `datediff` give the number of days.
+
+- What is computed from intervals keeps their units: `INTERVAL '1' DAY + INTERVAL '1' HOUR` is an
+  `INTERVAL DAY TO HOUR`, and `sum`, `max`, `coalesce`, arrays and `UNION` of `INTERVAL DAY` give
+  `INTERVAL DAY`. They were `INTERVAL DAY TO SECOND`.
+
 - The server reads its executable with 16 threads as it starts, rather than one, which network
   block storage serves several times faster. After a reboot it answered up to 0.7 s later than
   it does now on a general-purpose EBS volume.
@@ -750,6 +758,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   others to the keys of its build side. A filter of a small build now carries the keys
   themselves, as in one process, so that such a scan can look them up in an index.
 
+- `DECLARE VARIABLE`, `SET VAR` and `DROP TEMPORARY VARIABLE`. A query reads a variable by its name,
+  or as `session.name` if a column has that name.
+
 - Recursive common table expressions: `WITH RECURSIVE r AS (anchor UNION ALL recursive term)`, on
   one node and on a cluster. `MAX RECURSION LEVEL n`, `spark.sql.cteRecursionLevelLimit` (100) and
   `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects
@@ -757,6 +768,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - Numbers and strings can be cast to every type of interval, as in `CAST('1 2:3:4.5' AS INTERVAL DAY
   TO SECOND)`, `CAST(90 AS INTERVAL MINUTE)` or `CAST('1-2' AS INTERVAL YEAR TO MONTH)`.
+
+- `column:path` reads a part of a `VARIANT`, as in `v:items[0].price::DECIMAL(10,2)`. It was a syntax
+  error.
+
+- Casts of a `VARIANT`, `variant_get` and `try_variant_get` to arrays, maps and structs, which were
+  refused, and from strings: `try_variant_get(v, '$.s', 'INT')` of `"12"` was `NULL`. A value that does
+  not fit fails with `INVALID_VARIANT_CAST`.
 
 - Scans of local Parquet files that a text index, equality index or page statistics narrow to some
   rows now keep the [decoded columns](docs/monitoring.md#decoded-parquet-batches) they read, as full
@@ -837,6 +855,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - Time travel on metadata tables, as in `SELECT * FROM t.files VERSION AS OF 'audit'`. SQL rejected
   it, and the DataFrame reader ignored options such as `snapshot-id` for them.
+
+- `TABLESAMPLE (n ROWS)`, which keeps any `n` rows of a table. It was rejected as not implemented.
 
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
@@ -932,6 +952,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 - `SHOW CREATE TABLE` for tables and views, `DESCRIBE QUERY`, and `DESCRIBE TABLE t column`. They were
+  rejected as not implemented.
+
+- `SET` lists the settings that the session changed, and `SET key` shows the value of one. They were
   rejected as not implemented.
 
 - `try_parse_json` returns NULL, and `parse_json` fails, for text that continues a number or a word,

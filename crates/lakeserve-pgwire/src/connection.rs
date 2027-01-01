@@ -1257,6 +1257,7 @@ impl Shape {
             | C::IsCached { .. }
             | C::DescribeQuery { .. }
             | C::ShowCreateTable { .. }
+            | C::ShowVariables { .. }
             | C::DescribeFunction { .. }
             | C::DescribeCatalog { .. }
             | C::DescribeDatabase { .. }
@@ -1265,6 +1266,9 @@ impl Shape {
             | C::SetCurrentCatalog { .. }
             | C::SetVariable { .. }
             | C::ResetVariable { .. }
+            | C::DeclareSessionVariables { .. }
+            | C::SetSessionVariables { .. }
+            | C::DropSessionVariable { .. }
             | C::CacheTable { .. }
             | C::UncacheTable { .. }
             | C::ClearCache

@@ -71,6 +71,7 @@ mod tests {
     mod insert;
     mod insert_into_several_tables;
     mod insert_partition;
+    mod interval_units;
     mod joined_ranges;
     mod json_file_options;
     mod kept_plans;
@@ -104,7 +105,10 @@ mod tests {
     mod rewrite_data_files;
     mod rewrite_memory;
     mod sentences;
+
+    mod row_samples;
     mod server_plans;
+    mod session_variables;
     mod sf100;
     mod sliding_aggregates;
     mod star_arguments;
@@ -124,6 +128,8 @@ mod tests {
     mod time_travel;
     mod try_arithmetic;
     mod unix_time;
+
+    mod variant_casts;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;
