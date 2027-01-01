@@ -73,6 +73,8 @@ mod tests {
     mod merge_on_read;
     mod metadata_cleanup;
 
+    mod pipe_syntax;
+
     mod percentile_frequency;
 
     mod overlay;
