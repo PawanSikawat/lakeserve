@@ -95,6 +95,8 @@ mod tests {
     mod server_plans;
     mod sf100;
     mod sliding_aggregates;
+    mod star_arguments;
+
     mod sql_keywords;
     mod statistics_on_write;
     mod storage_credentials;

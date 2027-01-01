@@ -763,6 +763,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   first request creates `otel_traces`. Table formats can supply rows of their own. See
   [OpenTelemetry traces](docs/opentelemetry.md).
 
+- `*` and `t.*` as arguments of any function and in `IN` lists, as in `coalesce(*)`,
+  `concat(t.*, 'x')`, `struct(* EXCEPT (b))` or `2 IN (*)`. They failed with "Physical plan does not
+  support logical expression Wildcard". `count(t.*)` is refused, as in Spark.
+
 - The join reorder can price the files and row groups that a join's dynamic filter lets
   the scans of its probe side skip, from the key bounds in the files' footers. Set
   `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
