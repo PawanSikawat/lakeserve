@@ -125,6 +125,7 @@ mod tests {
 
     mod modes;
 
+    mod parquet_settings;
     mod partition_overwrite;
     mod pivoting;
     mod pivots_after_aliases;
