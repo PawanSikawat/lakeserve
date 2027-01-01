@@ -38,6 +38,7 @@ mod tests {
     mod add_files;
     mod aggregate_arguments;
     mod approx_distinct;
+    mod argument_types;
     mod arguments_by_name;
     mod array_items;
     mod avro_files;
@@ -65,10 +66,12 @@ mod tests {
     mod databases;
     mod date_arithmetic;
     mod described_queries;
+    mod documented_examples;
 
     mod dates_and_numbers;
     mod datetime_operands;
     mod empty_inputs;
+    mod error_conditions;
     mod execute_immediate;
     mod expire_snapshots;
     mod file_counts;
@@ -83,6 +86,7 @@ mod tests {
     mod functions;
     mod functions_below_joins;
     mod generators_over_aggregates;
+    mod geometries;
     mod grouping_sets;
     mod hexadecimal_numbers;
     mod iceberg_changes;
@@ -105,10 +109,12 @@ mod tests {
     mod listing_reads;
     mod live_views;
     mod local_drop;
+    mod long_expressions;
     mod manifest_settings;
     mod map_fields;
     mod materialize_index;
     mod math_edges;
+    mod merge_names;
     mod merge_on_read;
     mod metadata_cleanup;
     mod metadata_columns;
@@ -120,9 +126,14 @@ mod tests {
     mod percentile_frequency;
     mod pipe_syntax;
 
+    mod missing_paths;
+    mod nested_nullability;
+    mod nullable_query_columns;
     mod overlay;
+    mod pandas_functions;
     mod partition_types;
     mod partitions;
+    mod spark_syntax;
 
     mod modes;
 
@@ -136,6 +147,7 @@ mod tests {
     mod range_arguments;
     mod recursive_ctes;
     mod register_table;
+    mod repartition_hints;
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_manifests;
@@ -159,6 +171,7 @@ mod tests {
     mod stack_rows;
 
     mod special_datetimes;
+    mod sql_functions;
     mod statistics_on_write;
     mod storage_credentials;
     mod stored_binary;
@@ -167,6 +180,7 @@ mod tests {
     mod struct_comparisons;
     mod table_options;
     mod tables;
+    mod tables_by_path;
     mod temporary_view_names;
 
     mod text_files;

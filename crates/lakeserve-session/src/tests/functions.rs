@@ -20,7 +20,20 @@ const REVIEWED: &str = include_str!("reviewed_functions.txt");
 
 /// Calls of the scalar functions that plans can name and that a session does not list, which
 /// have no examples of their own.
-const UNLISTED: [(&str, &str); 22] = [
+const UNLISTED: [(&str, &str); 26] = [
+    (
+        "array_binary_search",
+        "SELECT array_binary_search(array(1.0D, 2.0D), 2.0D)",
+    ),
+    ("distributed_id", "SELECT distributed_id()"),
+    (
+        "distributed_sequence_id",
+        "SELECT distributed_sequence_id(true)",
+    ),
+    (
+        "timestamp_ntz_to_long",
+        "SELECT timestamp_ntz_to_long(TIMESTAMP_NTZ'2024-01-01 00:00:00')",
+    ),
     (
         "array",
         "SELECT array(a, b)[a] FROM VALUES (1, 2) AS t(a, b)",
@@ -736,7 +749,7 @@ async fn unsupported_spark_functions_are_not_listed_and_their_calls_fail() -> Re
     let listed = rows_of(&tables.sql("SHOW FUNCTIONS").await?)?;
     // `CAST(expr AS type)` is syntax that Spark lists as a function.
     assert!(listed.iter().any(|name| name == "cast"));
-    for name in ["measure", "reflect", "st_srid", "to_avro"] {
+    for name in ["measure", "reflect", "schema_of_avro", "to_avro"] {
         assert!(!listed.iter().any(|listed| listed == name), "{name}");
         let described = format!("DESCRIBE FUNCTION {name}");
         assert!(tables.sql(&described).await.is_err(), "{described}");
@@ -748,7 +761,7 @@ async fn unsupported_spark_functions_are_not_listed_and_their_calls_fail() -> Re
             "SELECT measure(v) OVER () FROM VALUES (1) AS t(v)",
             "measure",
         ),
-        ("SELECT st_srid(NULL)", "st_srid"),
+        ("SELECT schema_of_avro(NULL)", "schema_of_avro"),
         ("SELECT TO_AVRO(1)", "to_avro"),
     ] {
         let error = tables

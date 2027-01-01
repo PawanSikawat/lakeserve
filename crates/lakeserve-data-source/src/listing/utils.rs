@@ -15,6 +15,7 @@ use datafusion_datasource::file_sink_config::FileSinkConfig;
 use datafusion_session::Session;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use lakeserve_common_datafusion::schema::with_nullable_values;
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
@@ -79,8 +80,34 @@ pub fn try_merge_normalized(
     nanoseconds: NanosecondTimestamps,
 ) -> Result<Schema> {
     Ok(Schema::try_merge(schemas.into_iter().map(|schema| {
-        normalize_unsupported_fields(&schema, nanoseconds, Views::Plain)
+        with_mergeable_maps(normalize_unsupported_fields(
+            &schema,
+            nanoseconds,
+            Views::Plain,
+        ))
     }))?)
+}
+
+/// [`Schema::try_merge`] unites the nullability of the parts of structs and lists, but not that of
+/// the values of maps, which files of one table can disagree on.
+fn with_mergeable_maps(schema: Schema) -> Schema {
+    fn has_map(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::Map(..) => true,
+            DataType::List(field) | DataType::LargeList(field) => has_map(field.data_type()),
+            DataType::Struct(fields) => fields.iter().any(|field| has_map(field.data_type())),
+            _ => false,
+        }
+    }
+    let fields = schema.fields().iter().map(|field| {
+        if has_map(field.data_type()) {
+            let data_type = with_nullable_values(field.data_type());
+            Arc::new(field.as_ref().clone().with_data_type(data_type))
+        } else {
+            Arc::clone(field)
+        }
+    });
+    Schema::new_with_metadata(fields.collect::<Vec<_>>(), schema.metadata)
 }
 
 fn normalize_unsupported_fields(
@@ -172,7 +199,10 @@ pub fn infer_listing_compression(
     Ok(inferred)
 }
 
-/// List up to 10 files per URL into in-memory groups, suitable for schema inference, compression
+/// How many files are listed for what one or a few of them tell.
+pub const SAMPLED_FILES: usize = 10;
+
+/// List up to `limit` files per URL, or all, into in-memory groups, suitable for schema inference, compression
 /// inference, and partition inference.
 ///
 /// File extensions are intentionally ignored since `ListingTableUrl` carries the filtering glob
@@ -181,6 +211,7 @@ pub async fn sample_listing_files<'a>(
     ctx: &dyn Session,
     urls: &'a [ListingTableUrl],
     path_glob_filter: Option<&'a PathGlobFilter>,
+    limit: Option<usize>,
 ) -> Result<Vec<ListingFileSample<'a>>> {
     let mut samples = vec![];
     for url in urls {
@@ -189,7 +220,7 @@ pub async fn sample_listing_files<'a>(
             .await?
             // Empty files can't contribute to schema / partition inference and may error when read.
             .try_filter(|meta| futures::future::ready(meta.size > 0))
-            .take(10)
+            .take(limit.unwrap_or(usize::MAX))
             .try_collect()
             .await?;
         samples.push(ListingFileSample {

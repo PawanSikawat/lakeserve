@@ -17,32 +17,33 @@ use crate::ast::keywords;
 use crate::ast::keywords::{
     Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
     Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collation, Collection, Column,
-    Columns, Comment, Compute, Constraint, Cost, Create, Current, Data, Database, Databases,
-    Dbproperties, Declare, Default, Defined, Delete, Delimited, Desc, Describe, Directory,
-    Distributed, Drop, Escaped, Evolution, Execute, Exists, Explain, Extended, External, Fields,
-    Fileformat, First, For, Format, Formatted, From, Function, Functions, Generated, Global,
-    Identity, If, Immediate, In, Increment, Index, Indexes, Inpath, Inputformat, Insert, Interval,
-    Into, Is, Items, Keys, Lazy, Like, Limit, Lines, Load, Local, Location, Map, Matched,
-    Materialize, Merge, Msck, Name, Namespace, Namespaces, Noscan, Not, Null, On, Options, Or,
-    Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover,
-    Refresh, Rename, Repair, Replace, Reset, Restrict, Row, Schema, Schemas, Serde,
-    Serdeproperties, Set, Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables,
-    Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache,
-    Unset, Update, Use, User, Using, Values, Var, Variable, Verbose, Verify, View, Views, When,
-    With, Zone,
+    Columns, Comment, Compute, Constraint, Contains, Cost, Create, Current, Data, Database,
+    Databases, Dbproperties, Declare, Default, Defined, Definer, Delete, Delimited, Desc, Describe,
+    Deterministic, Directory, Distributed, Drop, Escaped, Evolution, Execute, Exists, Explain,
+    Extended, External, Fields, Fileformat, First, For, Format, Formatted, From, Function,
+    Functions, Generated, Global, Identity, If, Immediate, In, Increment, Index, Indexes, Inpath,
+    Inputformat, Insert, Interval, Into, Invoker, Is, Items, Keys, Language, Lazy, Like, Limit,
+    Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Msck, Name, Namespace,
+    Namespaces, Noscan, Not, Null, On, Options, Or, Outputformat, Overwrite, Partition,
+    Partitioned, Partitions, Properties, Purge, Reads, Recover, Refresh, Rename, Repair, Replace,
+    Reset, Restrict, Return, Returns, Row, Schema, Schemas, Security, Serde, Serdeproperties, Set,
+    Show, Sorted, Source, Sql, Start, Statistics, Stored, System, Table, Tables, Target,
+    Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset,
+    Update, Use, User, Using, Values, Var, Variable, Verbose, Verify, View, Views, When, With,
+    Zone,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
     Ampersand, Asterisk, Caret, Colon, Comma, DoubleEquals, DoubleGreaterThan, DoubleLessThan,
     DoubleVerticalBar, Equals, ExclamationMark, GreaterThan, GreaterThanEquals, LeftParenthesis,
-    LessThan, LessThanEquals, LessThanGreaterThan, Minus, NotEquals, Percent, Plus,
+    LessThan, LessThanEquals, LessThanGreaterThan, Minus, NotEquals, Percent, Period, Plus,
     RightParenthesis, Semicolon, Slash, Spaceship, Tilde, TripleGreaterThan, VerticalBar,
 };
 use crate::ast::query::{
     AliasClause, FromFirstBody, IdentList, NamedExpr, Query, QueryModifier, TableOptionsClause,
     WhereClause, WithClause,
 };
-use crate::ast::source::SourceQuery;
+use crate::ast::source::{SourceQuery, Sourced};
 use crate::combinator::{boxed, compose, sequence, unit};
 use crate::common::Sequence;
 use crate::options::ParserOptions;
@@ -328,6 +329,16 @@ pub enum Statement {
         function: Function,
         name: ObjectName,
     },
+    CreateFunction {
+        create: Create,
+        or_replace: Option<(Or, Replace)>,
+        temporary: Option<Either<Temp, Temporary>>,
+        function: Function,
+        if_not_exists: Option<(If, Not, Exists)>,
+        name: ObjectName,
+        #[parser(function = |(_, q, e, d), o| compose((q, e, d), o))]
+        definition: FunctionDefinition,
+    },
     DropFunction {
         drop: Drop,
         temporary: Option<Either<Temp, Temporary>>,
@@ -499,7 +510,7 @@ pub enum Statement {
     },
     ResetProperty {
         reset: Reset,
-        key: Option<PropertyKey>,
+        key: Option<ConfigKey>,
         // Anything after the key is kept only to report the statement as malformed like Spark.
         rest: Option<ConfigValue>,
     },
@@ -594,11 +605,19 @@ pub enum TimeZoneValue {
 /// Unlike a table property, the value is raw text or a backtick-quoted string.
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 pub struct SetPropertyKeyValue {
-    pub key: PropertyKey,
+    pub key: ConfigKey,
     #[parser(function = |_, o| config_assignment(o).or_not())]
     pub value: Option<(Equals, ConfigValue)>,
     // Preserve malformed tails so the analyzer can return Spark's SET syntax error.
     pub rest: Option<ConfigValue>,
+}
+
+/// The key of `SET` and `RESET`, whose parts are separated by periods and colons, such as
+/// `hiveconf:my.key`.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum ConfigKey {
+    Name(Sequence<Ident, Either<Period, Colon>>),
+    Literal(StringLiteral),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
@@ -940,6 +959,66 @@ pub enum CreateViewClause {
     Properties(Tblproperties, PropertyList),
 }
 
+/// What follows the name in `CREATE FUNCTION`.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Query, Expr, DataType)")]
+pub struct FunctionDefinition {
+    pub left: LeftParenthesis,
+    #[parser(function = |(_, e, d), o| sequence(compose((e, d), o), unit(o)).or_not())]
+    pub parameters: Option<Sequence<FunctionParameter, Comma>>,
+    pub right: RightParenthesis,
+    #[parser(function = |(_, _, d), o| unit(o).then(compose(d, o)).or_not())]
+    pub returns: Option<(Returns, FunctionReturns)>,
+    pub clauses: Vec<FunctionClause>,
+    pub r#return: Return,
+    #[parser(function = |(q, e, _), o| compose((q, e), o))]
+    pub body: FunctionBody,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Expr, DataType)")]
+pub struct FunctionParameter {
+    pub name: Ident,
+    #[parser(function = |(_, d), _| d)]
+    pub data_type: DataType,
+    pub not_null: Option<(Not, Null)>,
+    #[parser(function = |(e, _), o| unit(o).then(compose(e, o)).or_not())]
+    pub default: Option<(Default, Sourced<Expr>)>,
+    pub comment: Option<(Comment, StringLiteral)>,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "DataType")]
+pub enum FunctionReturns {
+    Table {
+        table: Table,
+        #[parser(function = |d, o| compose(d, o))]
+        columns: Option<ViewColumnList>,
+    },
+    Scalar(#[parser(function = |d, _| d)] DataType),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum FunctionClause {
+    Comment(Comment, StringLiteral),
+    Language(Language, Ident),
+    Deterministic(Option<Not>, Deterministic),
+    Contains(Contains, Sql),
+    Reads(Reads, Sql, Data),
+    Security(Sql, Security, Either<Definer, Invoker>),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Query, Expr)")]
+pub enum FunctionBody {
+    /// `(SELECT 1) + 1` starts as a query does and is none.
+    Query(
+        #[parser(function = |(q, _), o| compose(q, o).then_ignore(statement_end(o).rewind()))]
+        SourceQuery,
+    ),
+    Expr(#[parser(function = |(_, e), o| compose(e, o))] Sourced<Expr>),
+}
+
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "DataType")]
 pub struct ViewColumnList {
@@ -1147,10 +1226,21 @@ pub enum AlterTableOperation {
     },
     AlterColumn {
         alter: Either<Alter, Change>,
-        column: Column,
+        column: Option<Column>,
         name: ObjectName,
         #[parser(function = |(e, d), o| compose((e, d), o))]
         operation: AlterColumnOperation,
+    },
+    /// Hive's form, which repeats the name of the column and describes all of it.
+    ChangeColumn {
+        change: Change,
+        column: Option<Column>,
+        name: ObjectName,
+        new_name: Ident,
+        #[parser(function = |(_, d), _| d)]
+        data_type: DataType,
+        #[parser(function = |(e, _), o| compose(e, o))]
+        options: Vec<ColumnAlterationOption>,
     },
     ReplaceColumns {
         replace: Replace,

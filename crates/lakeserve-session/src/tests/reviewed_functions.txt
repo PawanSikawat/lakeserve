@@ -114,6 +114,7 @@ scalar array_add
 scalar array_any_value
 scalar array_append
 scalar array_avg
+scalar array_binary_search
 scalar array_compact
 scalar array_concat
 scalar array_dims
@@ -226,6 +227,7 @@ scalar hll_sketch_estimate
 scalar hll_union
 scalar initcap
 scalar inner_product
+scalar is_valid_variant
 scalar is_variant_null
 scalar isnan
 scalar iszero
@@ -389,6 +391,8 @@ scalar sqrt
 scalar st_asbinary
 scalar st_geogfromwkb
 scalar st_geomfromwkb
+scalar st_setsrid
+scalar st_srid
 scalar starts_with
 scalar str_to_map
 scalar string_to_array

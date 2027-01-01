@@ -8,6 +8,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `${name}` in the text of a statement is the value of the session's setting `name`, as in Spark:
+  `SET day = 2026-01-01` and then `SELECT * FROM events WHERE date = '${day}'`. Also as
+  `${hiveconf:name}`, `${hivevar:name}`, `${spark:name}` and `${sparkconf:name}`, and in the text that
+  `EXECUTE IMMEDIATE` runs. A setting that is not set is empty text.
+  `SET spark.sql.variable.substitute = false` keeps such text as it is. `${env:...}` and
+  `${system:...}`, which would show the server's environment, are not replaced.
+
 - A partition column of files read by their path has the type of its values, as in Spark: `day` is a
   DATE in `day=2024-01-02`, and `n` an INT in `n=1`, so that `ORDER BY n` and `n + 1` work as for a
   stored column. They were strings. `spark.sql.sources.partitionColumnTypeInference.enabled=false`
@@ -38,6 +45,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   for inputs of `UNION` with different numbers of columns have Spark's messages and conditions. That
   of a missing column proposes similar ones.
 
+- A name without a table in a MERGE that both tables have is ambiguous, as in Spark, where it was the
+  target's column: write `t.v = s.v` and `SET v = t.v + 1`. The parameters of lambda functions in a
+  MERGE hide columns of the same name.
 - Syntax errors have Spark's condition `PARSE_SYNTAX_ERROR` and say at which line and position they
   are. They gave offsets in the text.
 
@@ -63,6 +73,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   '2020-01-03' - DATE '2020-01-01')` is `INTERVAL '2' DAY` and was `2`. `CAST(... AS INT)` and
   `datediff` give the number of days.
 
+- JSON files are read as Spark reads them without any option too. Until now this took an option such as
+  `mode`:
+  - A malformed line no longer fails the read. Its row is NULL, and the column `_corrupt_record` has
+    its text. Set `mode` to `FAILFAST` for an error.
+  - The types of the columns come from all lines of all files. They came from 1000 lines of at most 10
+    files, so that a later value of another type failed the read. Set `schemaInferMaxRecords` to read
+    fewer lines, or give a schema, which reads no line twice.
+  - Columns without a schema are in the order of their names. They were in the order of the files.
+  - Values of different types in a column are strings: numbers and booleans, or objects and arrays,
+    which keep their text.
 - What is computed from intervals keeps their units: `INTERVAL '1' DAY + INTERVAL '1' HOUR` is an
   `INTERVAL DAY TO HOUR`, and `sum`, `max`, `coalesce`, arrays and `UNION` of `INTERVAL DAY` give
   `INTERVAL DAY`. They were `INTERVAL DAY TO SECOND`.
@@ -118,12 +138,25 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   them before (a version 3 table kept the text of the `DEFAULT`), so that inserts wrote
   NULL for the column.
 
+- A read of a path where there is nothing fails with `PATH_NOT_FOUND`, as in Spark: a mistyped path, or
+  a pattern that no file matches. It had no rows, so that `INSERT INTO t SELECT * FROM ...` copied
+  nothing without an error. A directory without files fails with `UNABLE_TO_INFER_SCHEMA`, unless the
+  read has a schema. Tables can still be without files.
 - Data files that an Iceberg table with a sort order writes declare the order in their Parquet
   footers (`sorting_columns`), and set `sort_order_id` only when their rows follow the table's
   order. Files that a merge-on-read `UPDATE` or `MERGE` writes, in the order of their position
   deletes, no longer claim the table's sort order. See
   [Sorted tables](docs/iceberg.md#sorted-tables).
 
+- Statements that Spark refuses are refused when they are planned: functions with a wrong number of
+  arguments, such as `substring('a')`, tables and views with two columns of one name, aggregates in
+  the condition of a join, and numbers that their type does not have, as in `CAST(1 AS
+  DECIMAL(50, 2))`. `assert_true(NULL)` raises the error of a condition that is not true.
+- The errors of about a hundred kinds of wrong statements have the condition, the message and the
+  parameters that Spark gives them: columns missing from `GROUP BY` (`MISSING_AGGREGATION`),
+  aggregates within aggregates, in `WHERE` or in `GROUP BY`, positions out of range, invalid limits,
+  missing fields of structs, subqueries with several columns or rows, unknown settings and wrong
+  values of settings. Many of them named the internal names of columns, such as `#2`.
 - On a cluster, [scan steering](docs/cluster.md#moving-work-as-a-stage-runs) uses a
   worker's measured scan rate to estimate a peer's progress before its first report.
   This helps repeated selective scans keep ranges on workers that cached their filters.
@@ -191,6 +224,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `nullif` and `JOIN .. USING` too. Without ANSI mode, the key of a `FULL JOIN .. USING` of a string
   and another type is a string.
 
+- Functions refuse arguments of types that Spark refuses, with `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE`:
+  `upper(array(1))`, `year(5)`, `sum(true)`, `date_add(d, 1.5)`. Many of them took the argument as a
+  string or a number, or failed while the query ran.
 - Files are skipped by the statistics of a DECIMAL column of more than 15 digits that is compared
   with a DOUBLE or FLOAT constant, or, without ANSI mode, with a string. Every file was read before.
 
@@ -336,6 +372,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The default of `lag` and `lead` is cast to the type of the values as `CAST` does, and a DATE for
   numbers is refused, where its days since 1970 were returned.
 
+- A persistent view does not read a CTE of the query that reads it instead of its own table of that
+  name.
+- A `LATERAL` query over a derived table works with column aliases:
+  `LATERAL (SELECT * FROM (SELECT k + 1 AS a, 2 AS b) q) t(x, y)` failed with `No field named`.
 - `SHOW DATABASES`, `SHOW VIEWS`, `SHOW COLUMNS` and `SHOW CATALOGS` have the columns that they have in
   Spark: `namespace`; `namespace`, `viewName` and `isTemporary`; `col_name`; and `catalog`. They had
   those of `spark.catalog.listDatabases()` and its like, so that programs that read the columns by name
@@ -345,6 +385,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `SHOW TABLE EXTENDED` shows the schema as the tree that Spark makes, with its type names and nested
   fields. The comment of a table that a query created is its `Comment` and no longer one of its
   properties, there and in `DESCRIBE TABLE EXTENDED`.
+- The columns of a table that a query defines (`CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE
+  ... AS SELECT`, `saveAsTable`, `writeTo(...).create()`) can all be NULL, as in Spark. A column took
+  `NOT NULL` from a query that never gives NULL, such as `SELECT 1 AS a`, and a later insert of NULL
+  failed with `NOT_NULL_ASSERT_VIOLATION`. Tables that exist keep their columns; for an Iceberg
+  table use `ALTER TABLE t ALTER COLUMN a DROP NOT NULL`.
 - Without `spark.sql.warehouse.dir`, tables are in the absolute path of `spark-warehouse`. An Iceberg
   table could not be created there, as its location has to be absolute.
 
@@ -365,6 +410,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `commit.retry.*` properties when another writer commits first, and wait between their attempts.
   They tried five times without waiting, which a busy table could refuse every time.
 
+- The types of CSV files read with `inferSchema`, and of JSON files, come from all files. Only 10 of
+  them were read, and a type that did not fit the others failed the read.
+- `df.repartitionByRange` and the hint `REPARTITION_BY_RANGE` put rows in partitions by consecutive
+  ranges of the keys, so that files written from them do not overlap. They went by the hash of the
+  keys, or were ignored. `df.repartitionById` and `df.zipWithIndex()` work.
 - `INSERT INTO t VALUES ...` into an Iceberg table works on a server without a configured catalog. It
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.
@@ -375,6 +425,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `INSERT` of rows with a NULL in a partition column works for Parquet, CSV and JSON tables. It
   failed.
+
+- Arrays, structs and maps of the same type can be mixed whatever the optimizer finds out about them.
+  `array(array(nullif(1, 2)), array(c))`, `if(c, named_struct('a', nullif(1, 2)), named_struct('a',
+  3))`, comparisons, `concat`, `array_append` and others failed with errors about types, or lost the
+  connection, when a part of one value was found to never be NULL.
 
 - `lakeserve install --data-dir DIR` with a relative `DIR` writes its absolute path into the
   service. The service starts in another directory (`/` under launchd, the home directory under
@@ -447,6 +502,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
 
+- More of Spark's statements are read:
+  - Hive's `ALTER TABLE t CHANGE [COLUMN] a a BIGINT [COMMENT 'text'] [FIRST | AFTER b]`, which
+    changes the type, the comment and the position of a column together. `COLUMN` is optional in
+    `ALTER TABLE t ALTER a TYPE BIGINT` too.
+  - Names for only the columns of a table: `FROM VALUES (1, 2) AS (a, b)`,
+    `FROM explode(list) AS (x)` and `FROM (SELECT 1, 2) AS (a, b)`.
+  - `FROM t LATERAL VIEW explode(list) e AS x SELECT ...`, and the same before several `INSERT`s.
+  - `CREATE TEMPORARY TABLE t (a INT) USING parquet`, which creates a temporary view. A temporary
+    view `USING` a file format can have columns and no path, and is then empty.
+  - Keys with colons, as in `SET hiveconf:name = 5`, and the type `STRING COLLATE UTF8_BINARY`.
 - `regexp_replace` with a start position. It was refused.
 
 - Text files with `\r\n` line ends could get an empty line more where a line end fell between two
@@ -458,6 +523,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `left` and `right` of a negative length give an empty string: `left('abcd', -2)` was `ab`.
 
+- Functions take the types of arguments that Spark casts for them: `levenshtein(7, 75)`,
+  `split(ts, ' ')`, `trim(true)`, `rpad('a', 2.5D, 'b')`, `chr(65.9D)`, `upper` of a VARIANT. They
+  failed, with an error about DataFusion's signatures. `ceil` and `floor` of a DOUBLE with a number
+  of digits compute in DECIMAL, so that `ceil(0.1D + 0.2D, 1)` is `0.3` and was `0.4`.
+- `CREATE TABLE t USING parquet OPTIONS (path '/data/t')` is a table of the files at that path, as in
+  Spark. The path was ignored, so that the table was empty. `SHOW CREATE TABLE` prints the options of
+  a table as `OPTIONS`, and `spark.catalog.createTable("t", path, "parquet")` needs no schema.
+- `df.write.option("path", p).saveAsTable("t")` fails if the table exists at another path. It wrote
+  to the path of the table and ignored the other.
 - `concat_ws` takes arrays of other types than strings, and `nanvl(1D, 1 / 0D)` does not compute the
   value that it does not need.
 
@@ -481,6 +555,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `unix_seconds(TIMESTAMP '1969-12-31 23:59:59.5')` is -1, not 0. `date_trunc` with a unit that it
   does not know is NULL instead of an error, and so are `hour(NULL)` and its kin.
 
+- `shuffle` takes a seed and returns the order that Spark returns for it. `variant_explode_outer`
+  keeps a row for a variant without elements. `is_valid_variant` is available, and `show()` prints
+  intervals as Spark does, such as `INTERVAL '1-1' YEAR TO MONTH`.
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
 
@@ -925,6 +1002,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `TRUNCATE TABLE ... PARTITION`, for tables of files. `DROP`, `RENAME` and `TRUNCATE` need a managed
   table: the partitions of an external table are the directories that it has files in, and its files
   are not deleted.
+
+- Most of pandas on Spark (`pyspark.pandas`) works: `describe`, `std`, `skew`, `mode`, `prod`,
+  `rolling`, `ewm`, `interpolate`, `nlargest` of groups, the default index and more. They failed
+  because the functions that it calls were missing. Methods that run Python code on the server,
+  among them most of `.str`, are still not available. See
+  [pandas on Spark](docs/spark-connect.md#pandas-on-spark).
+
+- `sum` and `avg` of a TIMESTAMP give the seconds since 1970 as a DOUBLE, as in Spark.
 - `SHOW PARTITIONS t`, also with `PARTITION (p = 1)`, and `catalog.listPartitions` list the partitions
   of a table of files. `MSCK REPAIR TABLE t`, `ALTER TABLE t RECOVER PARTITIONS` and
   `catalog.recoverPartitions` work too. A table has the partitions of its directories, so these
@@ -933,6 +1018,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the schemas that Spark gives them: `read_avro('events/*.avro')`, `CREATE TABLE ... USING avro` and
   `spark.read.format("avro")`. They were refused.
 
+- Temporary functions in SQL: `CREATE TEMPORARY FUNCTION f(x INT, y INT DEFAULT 1) RETURNS INT RETURN
+  x + y`. The body is an expression or a query, and `RETURNS TABLE (...)` makes a function for the
+  `FROM` clause. `DESCRIBE FUNCTION`, `SHOW USER FUNCTIONS` and `DROP TEMPORARY FUNCTION` know them.
 - Iceberg writes follow `write.manifest.compression-codec` and `write.manifest.compression-level`.
   Manifests of tables that set no codec stay uncompressed, which is fastest to read. With
   `write.summary.partition-limit`, the summary of a snapshot that changes no more partitions than that
@@ -955,6 +1043,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   as does a DataFrame write with the option `branch`. `table.tag_<name>`, `table.snapshot_id_<id>` and
   `table.at_timestamp_<milliseconds>` are read.
 
+- `st_srid` and `st_setsrid`, the identifier in `st_geomfromwkb(wkb, srid)` and the byte order in
+  `st_asbinary(shape, 'XDR')`. `typeof` names the types of shapes, such as `geometry(4326)`, and WKB
+  that is not valid fails with Spark's conditions.
 - `df.sameSemantics` and `df.semanticHash` work. `df.storageLevel` and `df.is_cached` tell what
   `df.cache()`, `df.persist()` and `CACHE TABLE` asked for; they always said memory and off-heap.
 
@@ -1271,6 +1362,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   part is aggregated in the cache, as one process already does. On two workers of 4 cores ClickBench
   q32, which makes 35 million groups, takes 17% less time, and 74% less with 1.75 GiB a worker,
   where it no longer spills.
+
+- Queries whose expressions are long or nest deeply are planned faster. A sum of 80 terms took the cube
+  of its length and is planned ten times faster, and functions between nested `IF`s or `CASE`s doubled
+  the time with each level, so that 20 levels did not finish.
 
 - On a single server, a query that ran before takes the plans kept of it whatever number of other
   queries runs. The server used to plan it again, twice, for each number of cores that these left

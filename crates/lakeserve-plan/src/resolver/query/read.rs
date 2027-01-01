@@ -11,6 +11,7 @@ use datafusion_expr::{
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::lakehouse::TableAccessPurpose;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
 use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
@@ -36,6 +37,7 @@ use super::lookahead::Mentions;
 use super::recursion::invalid_recursive_cte;
 use super::sample::SAMPLE_ROUNDING_EPSILON;
 use crate::error::{PlanError, PlanResult};
+use crate::function::argument_count::check_argument_count;
 use crate::function::{get_built_in_table_function, is_built_in_generator_function};
 use crate::resolver::PlanResolver;
 use crate::resolver::inputs::{FileRead, TableRead};
@@ -587,10 +589,8 @@ impl PlanResolver<'_> {
         let spec_plan = lakeserve_sql_analyzer::statement::from_ast_statement(ast)?;
         let plan = match spec_plan {
             spec::Plan::Query(query_plan) => {
-                let mentions = Mentions::of(&query_plan);
-                state.mention_metadata_columns(mentions.metadata_columns());
-                self.look_up_tables_ahead(mentions, state).await;
-                self.resolve_query_plan(query_plan, state).await?
+                let mut scope = state.enter_own_scope();
+                self.resolve_stored_query(query_plan, scope.state()).await?
             }
             _ => {
                 return Err(PlanError::invalid("view definition must be a query"));
@@ -608,6 +608,18 @@ impl PlanResolver<'_> {
             state.register_missing_input_boundary(&plan);
             Ok(plan)
         }
+    }
+
+    /// Resolves the query of a view or a function, which the statement does not show.
+    pub(in crate::resolver) async fn resolve_stored_query(
+        &self,
+        query: spec::QueryPlan,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let mentions = Mentions::of(&query);
+        state.mention_metadata_columns(mentions.metadata_columns());
+        self.look_up_tables_ahead(mentions, state).await;
+        self.resolve_query_plan(query, state).await
     }
 
     /// Apply TABLESAMPLE clause to a LogicalPlan
@@ -732,6 +744,15 @@ impl PlanResolver<'_> {
         let Ok(function_name) = <Vec<String>>::from(name).one() else {
             return Err(PlanError::unsupported("qualified table function name"));
         };
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        if let Some(function) = manager.sql_function(&function_name)? {
+            let named = (named_arguments.into_iter())
+                .map(|(name, argument)| (name.into(), argument))
+                .collect();
+            return self
+                .resolve_sql_table_function(&function, arguments, named, state)
+                .await;
+        }
         let canonical_function_name = function_name.to_ascii_lowercase();
         // A table function that the session registered, such as a Python UDTF, keeps its name.
         if let Some((_, format)) = FILE_READ_FUNCTIONS
@@ -770,14 +791,16 @@ impl PlanResolver<'_> {
         } else {
             let schema = Arc::new(DFSchema::empty());
             let arguments = self.resolve_expressions(arguments, &schema, state).await?;
+            check_argument_count(&canonical_function_name, arguments.len())?;
             let table_function = match self.ctx.table_function(&canonical_function_name) {
                 Ok(f) => f,
                 _ => match get_built_in_table_function(&canonical_function_name) {
                     Ok(f) => f,
                     _ => {
-                        return Err(PlanError::unsupported(format!(
-                            "unknown table function: {function_name}"
-                        )));
+                        return Err(PlanError::condition(
+                            "UNRESOLVABLE_TABLE_VALUED_FUNCTION",
+                            &[("name", &quoted_name(&[&function_name]))],
+                        ));
                     }
                 },
             };
@@ -822,8 +845,9 @@ impl PlanResolver<'_> {
             )));
         };
         if let Some(missing) = paths.iter().find(|path| is_missing_local_path(path)) {
-            return Err(PlanError::invalid(format!(
-                "no such file or directory: {missing}"
+            return Err(PlanError::analysis(condition_message(
+                "PATH_NOT_FOUND",
+                &[("path", missing)],
             )));
         }
         let extension = file_format_of_path(first);
@@ -1128,13 +1152,13 @@ fn table_sample_system_no_scan() -> PlanError {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::prelude::SessionContext;
     use lakeserve_common::spec;
 
     use crate::config::PlanConfig;
     use crate::error::{PlanError, PlanResult};
     use crate::resolver::PlanResolver;
     use crate::resolver::state::PlanResolverState;
+    use crate::testing::create_session;
 
     #[test]
     fn missing_local_paths_are_told() {
@@ -1179,7 +1203,7 @@ mod tests {
 
     #[tokio::test]
     async fn table_functions_reject_named_arguments() -> PlanResult<()> {
-        let ctx = SessionContext::new();
+        let ctx = create_session()?;
         let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
         let int = |value| spec::Expr::Literal(spec::Literal::Int32 { value: Some(value) });
         let udtf = spec::ReadUdtf {

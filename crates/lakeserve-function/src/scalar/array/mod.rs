@@ -1,3 +1,4 @@
+pub mod array_binary_search;
 pub mod array_intersect;
 pub mod array_item;
 pub mod array_position;
@@ -14,4 +15,5 @@ pub mod spark_array_min_max;
 pub mod spark_array_sort;
 pub mod spark_array_transform;
 pub mod spark_sequence;
+pub mod spark_shuffle;
 pub mod spark_zip_with;

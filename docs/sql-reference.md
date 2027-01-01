@@ -17,10 +17,10 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `CREATE TABLE` | Stable | `USING`, `PARTITIONED BY` (columns or Iceberg transforms), `LOCATION`, `COMMENT`, `OPTIONS`, `TBLPROPERTIES`, `IF NOT EXISTS` and `OR REPLACE` work. `iceberg_rest`, `iceberg_local` and `glue` catalogs create only Iceberg tables. Only `UTF8_BINARY` collation. Iceberg tables reject `DEFAULT`, `GENERATED` and `IDENTITY` columns. |
 | `CREATE TABLE ... AS SELECT` | Stable | As `CREATE TABLE`. A column list, `SORTED BY`, bucketing and constraints are rejected. |
 | `REPLACE TABLE`, `CREATE OR REPLACE TABLE` | Stable | With or without `AS SELECT`. |
-| `CREATE TEMPORARY TABLE` | Not implemented | Rejected with an error that suggests `CREATE TEMPORARY VIEW`, which Lakeserve runs. |
+| `CREATE TEMPORARY TABLE ... USING` | Stable | Creates a temporary view, like Spark. Without `USING` or with `AS`, it is rejected with an error that suggests `CREATE TEMPORARY VIEW`. |
 | `CREATE TABLE ... LIKE` | Stable | Copies the columns, partitioning and format of a table, or the columns of a view. Takes `USING`, `LOCATION` and `TBLPROPERTIES`. |
 | `CREATE TABLE ... ROW FORMAT`, `CREATE TABLE ... CLUSTER BY` | Not implemented | |
-| `ALTER TABLE ... ADD`, `DROP`, `RENAME`, `ALTER COLUMN`, `REPLACE COLUMNS` | Stable | Column type, comment, nullability, position and default (Iceberg tables reject a default). `CHANGE COLUMN` means `ALTER COLUMN`. Hive's `CHANGE COLUMN old new type` is not parsed. Renaming needs a format with column IDs (Iceberg). CSV tables cannot add, drop, reorder or replace columns. |
+| `ALTER TABLE ... ADD`, `DROP`, `RENAME`, `ALTER COLUMN`, `REPLACE COLUMNS` | Stable | Column type, comment, nullability, position and default (Iceberg tables reject a default). `CHANGE COLUMN` means `ALTER COLUMN`, and Hive's `CHANGE COLUMN name name type [COMMENT ...] [FIRST or AFTER ...]` changes all of a column but its name. Renaming needs a format with column IDs (Iceberg). CSV tables cannot add, drop, reorder or replace columns. |
 | `ALTER TABLE ... SET TBLPROPERTIES`, `UNSET TBLPROPERTIES` | Stable | |
 | `ALTER TABLE ... DEFAULT COLLATION` | Stable | `UTF8_BINARY` only. |
 | `ALTER TABLE ... RENAME TO` | Stable | Works in `glue`, in `iceberg_rest` catalogs whose server implements it (not the Glue Iceberg REST endpoint), and within one database in `memory`. Not in `iceberg_local`. |
@@ -39,8 +39,9 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `CREATE VIEW` | Experimental | In `memory` catalogs and `iceberg_rest` catalogs whose server lists the view endpoints. Not in `iceberg_local` or `glue`. In `iceberg_rest`, `CREATE OR REPLACE VIEW` over an existing view is rejected. |
 | `ALTER VIEW` | Stable | `AS` a query, `RENAME TO`, and for persistent views `SET` and `UNSET TBLPROPERTIES`. A rename creates the view under its new name and then drops the old one. |
 | `DROP VIEW` | Stable | Temporary or persistent views, with `IF EXISTS`. |
-| `CREATE FUNCTION`, `CREATE TEMPORARY FUNCTION` | Work in progress | Not yet parsed. See [user-defined functions](sql-functions.md#user-defined-functions). |
-| `DROP FUNCTION`, `DROP TEMPORARY FUNCTION` | Work in progress | Runs, but there are no user-defined functions to drop. |
+| `CREATE TEMPORARY FUNCTION` | Stable | Functions whose bodies are SQL, scalar or `RETURNS TABLE`, with defaults and `OR REPLACE`. Not `AS` a class. See [user-defined functions](sql-functions.md#user-defined-functions). |
+| `CREATE FUNCTION` | Not implemented | No catalog keeps functions. |
+| `DROP TEMPORARY FUNCTION` | Stable | With `IF EXISTS`. |
 | `REFRESH FUNCTION` | Not implemented | |
 | `REFRESH TABLE` | Stable | Drops what the server holds of the table, also which files it found. Fails if the table does not exist. |
 | `SHOW PARTITIONS` | Stable | Tables of files, with an optional `PARTITION (p = 1, ...)`. A table has the partitions that have directories with files. |
@@ -151,7 +152,7 @@ operators, so no mode reproduces Spark's text. A query that runs on workers gets
 These Spark statements fail with a syntax error:
 
 - `CREATE`, `ALTER` and `DROP CATALOG`. Catalogs come from the server configuration.
-- `CREATE FUNCTION` (see above).
+- `CREATE FUNCTION` without `TEMPORARY` (see above).
 - `ADD`/`LIST FILE`, `JAR` and `ARCHIVE`.
 - `INSERT WITH SCHEMA EVOLUTION`, `INSERT ... REPLACE ON` and `REPLACE USING`.
 - Change queries (`CHANGES FROM VERSION ...`).

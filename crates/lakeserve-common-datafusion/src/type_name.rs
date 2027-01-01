@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, not_impl_err, plan_err};
+use lakeserve_common::geoarrow::spatial::SpatialType;
 use lakeserve_common::spec::{
     IntervalFieldType, IntervalUnit as SparkIntervalUnit, SPARK_INTERVAL_METADATA_KEY,
     SparkIntervalMetadata,
 };
 
-use crate::variant::is_marked_variant_storage_type;
+use crate::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 
 /// Spark's name of the type of `field`, as `typeof` gives it. The field tells the units of an interval,
 /// which its data type does not.
@@ -17,6 +18,7 @@ pub fn spark_field_type_to_string(field: &Field) -> Result<String> {
     let metadata = field.metadata().get(SPARK_INTERVAL_METADATA_KEY);
     match metadata.and_then(|json| SparkIntervalMetadata::from_json(json).ok()) {
         Some(interval) => Ok(interval_to_string(interval)),
+        None if let Some(spatial) = SpatialType::of(field)? => Ok(spatial.to_string()),
         None => spark_type_to_string(field.data_type()),
     }
 }
@@ -24,7 +26,7 @@ pub fn spark_field_type_to_string(field: &Field) -> Result<String> {
 /// Spark's name of the type of `field` in an error message.
 pub fn spark_sql_type(field: &Field) -> String {
     match field.data_type() {
-        data_type if is_marked_variant_storage_type(data_type) => "VARIANT".to_string(),
+        _ if is_variant_storage_field(field) => "VARIANT".to_string(),
         DataType::Struct(fields) => {
             let field = |field: &Arc<Field>| {
                 let null = if field.is_nullable() { "" } else { " NOT NULL" };

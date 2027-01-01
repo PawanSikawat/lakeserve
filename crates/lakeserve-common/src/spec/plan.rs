@@ -10,7 +10,7 @@ use crate::spec::expression::{
     ObjectName, SortOrder,
 };
 use crate::spec::literal::Literal;
-use crate::spec::{DataType, Identifier, Window};
+use crate::spec::{DataType, Identifier, SqlFunction, Window};
 use crate::stack::grow;
 
 /// Unresolved logical plan node for Lakeserve.
@@ -179,6 +179,7 @@ impl CommandPlan {
             | CommandNode::CreateView { .. }
             | CommandNode::Delete { .. }
             | CommandNode::DropDatabase { .. }
+            | CommandNode::CreateTemporaryFunction { .. }
             | CommandNode::DropFunction { .. }
             | CommandNode::DropIndex { .. }
             | CommandNode::DropTable { .. }
@@ -304,7 +305,7 @@ pub enum QueryNode {
     },
     RepartitionByExpression {
         input: Box<QueryPlan>,
-        partition_expressions: Vec<Expr>,
+        keys: RepartitionKeys,
         num_partitions: Option<usize>,
     },
     /// Hive's script transformation (`SELECT TRANSFORM ... USING 'script'`).
@@ -642,6 +643,10 @@ pub enum CommandNode {
     RegisterTableFunction(CommonInlineUserDefinedTableFunction),
     RefreshFunction {
         function: ObjectName,
+    },
+    CreateTemporaryFunction {
+        function: SqlFunction,
+        replace: bool,
     },
     DropFunction {
         function: ObjectName,
@@ -1185,6 +1190,19 @@ pub struct PivotValue {
     pub alias: Option<Identifier>,
 }
 
+/// What decides the partition of a row that a query repartitions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum RepartitionKeys {
+    /// The hash of the keys.
+    Hash(Vec<Expr>),
+    /// The range that the keys are in, of as many ranges with about as many rows each. The
+    /// partitions are in the order of the keys.
+    Range(Vec<SortOrder>),
+    /// The number of the partition, an INT. It is taken modulo the number of partitions.
+    PartitionId(Box<Expr>),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Unpivot {
@@ -1336,18 +1354,6 @@ impl CreateTableMode {
     pub fn replace_requires_existing(self) -> bool {
         matches!(self, Self::Replace)
     }
-}
-
-/// Returns whether a non-empty path or location is specified,
-/// either via the `location` argument or via `"path"` / `"location"` keys in options.
-/// Key comparison is case-insensitive and empty-string values are ignored.
-pub fn has_path_or_location(location: Option<&str>, options: &[(String, String)]) -> bool {
-    let has_location = location.is_some_and(|s| !s.trim().is_empty());
-    let has_path_in_options = options.iter().any(|(k, v)| {
-        !v.trim().is_empty()
-            && (k.eq_ignore_ascii_case("path") || k.eq_ignore_ascii_case("location"))
-    });
-    has_location || has_path_in_options
 }
 
 /// A column reference or typed column definition used in a `PARTITIONED BY` clause.

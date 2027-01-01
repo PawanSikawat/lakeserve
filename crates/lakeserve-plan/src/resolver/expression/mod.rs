@@ -15,6 +15,7 @@ use crate::function::datetime_utils::{interval_units, with_interval_units};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
+mod argument_casts;
 pub(super) mod attribute;
 mod cast;
 pub(super) mod coercion;
@@ -27,10 +28,9 @@ mod naming;
 mod ordering;
 mod predicate;
 mod sort;
-mod string_arguments;
 mod subquery;
 mod udf;
-mod unresolved;
+pub(super) mod unresolved;
 mod wildcard;
 mod window;
 
@@ -39,7 +39,7 @@ pub(crate) use coercion::{
     Unified, Widening, cast_implicitly, common_type, unify, with_units_of, with_units_of_value,
 };
 pub(crate) use ordering::{
-    check_distinct_columns, check_distribution_key, check_grouping_key, check_order,
+    check_distinct_columns, check_distribution_key, check_grouping_key, check_order, type_name,
 };
 pub(crate) use predicate::coerce_comparison_predicate;
 

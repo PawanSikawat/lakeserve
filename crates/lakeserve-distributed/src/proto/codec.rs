@@ -66,7 +66,6 @@ use datafusion_proto::physical_plan::{
 };
 use datafusion_proto::protobuf::{JoinType as ProtoJoinType, PhysicalSortExprNode};
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
-use datafusion_spark::function::array::shuffle::SparkShuffle;
 use datafusion_spark::function::bitmap::bitmap_count::BitmapCount;
 use datafusion_spark::function::bitwise::bit_count::SparkBitCount;
 use datafusion_spark::function::bitwise::bit_get::SparkBitGet;
@@ -92,6 +91,7 @@ use datafusion_spark::function::url::try_url_decode::TryUrlDecode;
 use datafusion_spark::function::url::url_decode::UrlDecode;
 use datafusion_spark::function::url::url_encode::UrlEncode;
 use lakeserve_catalog_system::physical_plan::SystemTableExec;
+use lakeserve_common::geoarrow::spatial::SpatialKind;
 use lakeserve_common_datafusion::array::record_batch::{read_record_batches, write_record_batches};
 use lakeserve_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, PartitionTransform,
@@ -138,9 +138,11 @@ use lakeserve_function::aggregate::kll_sketch::{
 use lakeserve_function::aggregate::kurtosis::KurtosisFunction;
 use lakeserve_function::aggregate::max_min_by::{MaxByFunction, MinByFunction};
 use lakeserve_function::aggregate::mode::ModeFunction;
+use lakeserve_function::aggregate::most_frequent::MostFrequentValues;
 use lakeserve_function::aggregate::percentile::PercentileFunction;
 use lakeserve_function::aggregate::percentile_disc::PercentileDisc;
 use lakeserve_function::aggregate::product::ProductFunction;
+use lakeserve_function::aggregate::range_bounds::RangeBounds;
 use lakeserve_function::aggregate::regr::{Regr, RegrType};
 use lakeserve_function::aggregate::schema_of_variant_agg::SchemaOfVariantAggFunction;
 use lakeserve_function::aggregate::skewness::SkewnessFunc;
@@ -152,6 +154,7 @@ use lakeserve_function::aggregate::try_avg::TryAvgFunction;
 use lakeserve_function::aggregate::tuple_sketch::TupleSketchAggregate;
 use lakeserve_function::aggregate::vector::avg::VectorAvg;
 use lakeserve_function::aggregate::vector_sum::VectorSum;
+use lakeserve_function::scalar::array::array_binary_search::ArrayBinarySearch;
 use lakeserve_function::scalar::array::array_intersect::ArrayIntersect;
 use lakeserve_function::scalar::array::array_item::ArrayItem;
 use lakeserve_function::scalar::array::array_position::SparkArrayPosition;
@@ -161,6 +164,7 @@ use lakeserve_function::scalar::array::spark_array_compact::SparkArrayCompact;
 use lakeserve_function::scalar::array::spark_array_item_with_position::ArrayItemWithPosition;
 use lakeserve_function::scalar::array::spark_array_min_max::{ArrayMax, ArrayMin};
 use lakeserve_function::scalar::array::spark_sequence::SparkSequence;
+use lakeserve_function::scalar::array::spark_shuffle::SparkShuffle;
 use lakeserve_function::scalar::array_struct_field::ArrayStructField;
 use lakeserve_function::scalar::collection::spark_concat::SparkConcat;
 use lakeserve_function::scalar::collection::spark_reverse::SparkReverse;
@@ -194,8 +198,8 @@ use lakeserve_function::scalar::datetime::timestamp_now::TimestampNow;
 use lakeserve_function::scalar::drop_struct_field::DropStructField;
 use lakeserve_function::scalar::explode::{Explode, explode_name_to_kind};
 use lakeserve_function::scalar::geo::st_asbinary::StAsBinary;
-use lakeserve_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
-use lakeserve_function::scalar::geo::st_geomfromwkb::StGeomFromWKB;
+use lakeserve_function::scalar::geo::st_from_wkb::StFromWkb;
+use lakeserve_function::scalar::geo::st_srid::{StSetSrid, StSrid};
 use lakeserve_function::scalar::json::{
     JsonObjectKeys, SparkFromJson, SparkSchemaOfJson, SparkToJson,
 };
@@ -227,6 +231,7 @@ use lakeserve_function::scalar::math::spark_unhex::SparkUnHex;
 use lakeserve_function::scalar::math::spark_uniform::SparkUniform;
 use lakeserve_function::scalar::misc::hll_sketch::{HllSketchEstimateFunction, HllUnionFunction};
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
+use lakeserve_function::scalar::misc::range_partition_id::RangePartitionId;
 use lakeserve_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use lakeserve_function::scalar::misc::spark_aes::{
     SparkAESDecrypt, SparkAESEncrypt, SparkTryAESDecrypt, SparkTryAESEncrypt,
@@ -276,6 +281,7 @@ use lakeserve_function::scalar::update_struct_field::UpdateStructField;
 use lakeserve_function::scalar::url::parse_url::ParseUrl;
 use lakeserve_function::scalar::url::spark_try_parse_url::SparkTryParseUrl;
 use lakeserve_function::scalar::variant::spark_cast_to_variant::SparkCastToVariant;
+use lakeserve_function::scalar::variant::spark_is_valid_variant::SparkIsValidVariant;
 use lakeserve_function::scalar::variant::spark_is_variant_null::SparkIsVariantNullUdf;
 use lakeserve_function::scalar::variant::spark_parse_json::SparkParseJson;
 use lakeserve_function::scalar::variant::spark_schema_of_variant::SparkSchemaOfVariantUdf;
@@ -293,7 +299,8 @@ use lakeserve_function::scalar::xml::to_xml::SparkToXml;
 use lakeserve_function::scalar::xml::xpath::Xpath;
 use lakeserve_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
 use lakeserve_function::window::{
-    SparkFirstLastValue, SparkFirstLastValueKind, SparkMergeSessions, SparkNtile,
+    ExponentialMean, NullsInARow, SparkFirstLastValue, SparkFirstLastValueKind, SparkMergeSessions,
+    SparkNtile,
 };
 use lakeserve_iceberg::physical_plan::{
     IcebergCommitExec, IcebergEqualityDeleteWriterExec, IcebergMergeMetadataExec,

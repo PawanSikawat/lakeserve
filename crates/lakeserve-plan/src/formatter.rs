@@ -376,6 +376,11 @@ impl PlanFormatter for SparkPlanFormatter {
                 Ok(format!("timestampdiff({})", arguments.join(", ")))
             }
             "random" => Ok(format!("rand({})", arguments.join(", "))),
+            // Spark names these calls without the seed and without the time zone.
+            "shuffle" => Ok(format!("{name}({})", arguments.at_least_one()?.0)),
+            "try_make_timestamp" if arguments.len() == 7 => {
+                Ok(format!("{name}({})", arguments[..6].join(", ")))
+            }
             "array_agg" => self.function_to_string("collect_list", arguments, is_distinct),
             "approx_percentile" | "percentile_approx" => Ok(format_function_with_default_argument(
                 name, arguments, 2, "10000",
@@ -385,6 +390,12 @@ impl PlanFormatter for SparkPlanFormatter {
             )),
             "overlay" => Ok(format_function_with_default_argument(
                 name, arguments, 3, "-1",
+            )),
+            "st_asbinary" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "NDR",
+            )),
+            "st_geomfromwkb" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "0",
             )),
             "split" => Ok(format_function_with_default_argument(
                 name, arguments, 2, "-1",
@@ -643,6 +654,27 @@ impl PlanFormatter for SparkPlanFormatter {
             "explode" | "explode_outer" => Ok("col".to_string()),
             "stack" => Ok("col0".to_string()),
             "current_database" => Ok("current_schema()".to_string()),
+            // Functions of pandas on Spark, whose constant arguments Spark leaves out.
+            "collect_top_k"
+            | "pandas_covar"
+            | "pandas_kurt"
+            | "pandas_mode"
+            | "pandas_product"
+            | "pandas_skew"
+            | "pandas_stddev"
+            | "pandas_var"
+            | "timestamp_ntz_to_long" => {
+                let (name, values) = match name {
+                    "pandas_covar" => (name, 2),
+                    "pandas_kurt" => ("pandas_kurtosis", 1),
+                    "pandas_skew" => ("pandas_skewness", 1),
+                    "pandas_var" => ("pandas_variance", 1),
+                    "timestamp_ntz_to_long" => ("cast_timestamp_ntz_to_long", 1),
+                    _ => (name, 1),
+                };
+                let values = arguments.iter().take(values).copied().collect::<Vec<_>>();
+                Ok(format!("{name}({})", values.join(", ")))
+            }
             "spark_partition_id" => {
                 let arguments = arguments.join(", ");
                 Ok(format!("{}({arguments})", name.to_uppercase()))

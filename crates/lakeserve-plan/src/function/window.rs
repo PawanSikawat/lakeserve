@@ -65,8 +65,11 @@ use crate::function::{
 };
 
 lazy_static! {
-    static ref BUILT_IN_WINDOW_FUNCTIONS: HashMap<&'static str, WinFunction> =
-        HashMap::from_iter(list_built_in_window_functions());
+    static ref BUILT_IN_WINDOW_FUNCTIONS: HashMap<&'static str, WinFunction> = HashMap::from_iter(
+        list_built_in_window_functions()
+            .into_iter()
+            .chain(crate::function::pandas::list_window_functions())
+    );
 }
 
 fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
@@ -294,7 +297,7 @@ fn kurtosis(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     })))
 }
 
-fn aggregate_udf_window_expr(
+pub(super) fn aggregate_udf_window_expr(
     func: Arc<AggregateUDF>,
     args: Vec<expr::Expr>,
     partition_by: Vec<expr::Expr>,
@@ -920,7 +923,7 @@ pub(crate) fn get_built_in_window_function(name: &str) -> PlanResult<WinFunction
             "[UNSUPPORTED_EXPR_FOR_WINDOW] Expression \"{name}\" not supported within a window function."
         )))
     } else if UNSUPPORTED_SPARK_FUNCTION_NAMES.contains(&name) {
-        Err(unknown_function_error(name))
+        Err(unknown_function_error(name, None))
     } else {
         Err(PlanError::unsupported(format!(
             "unknown window function: {name}"
@@ -973,6 +976,11 @@ pub(crate) fn filter_window_aggregate(
         Ok(Transformed::yes(expr::Expr::WindowFunction(function)))
     })?;
     Ok(filtered.data)
+}
+
+/// Whether `name` is a function that needs `OVER`.
+pub(crate) fn is_window_only_function(name: &str) -> bool {
+    BUILT_IN_WINDOW_FUNCTIONS.contains_key(name) && get_built_in_aggregate_function(name).is_err()
 }
 
 pub(crate) fn list_built_in_window_function_names() -> impl Iterator<Item = &'static str> {
