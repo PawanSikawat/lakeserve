@@ -304,6 +304,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the rows it read back from disk many times over, so that it merged few files at a time, or took
   the rows as too wide to merge and wrote them again one at a time.
 
+- `unix_seconds` and `unix_millis` round down before 1970 as well, as `CAST(ts AS BIGINT)` does:
+  `unix_seconds(TIMESTAMP '1969-12-31 23:59:59.5')` is -1, not 0. `date_trunc` with a unit that it
+  does not know is NULL instead of an error, and so are `hour(NULL)` and its kin.
+
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
 
