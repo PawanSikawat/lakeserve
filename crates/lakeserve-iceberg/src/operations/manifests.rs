@@ -78,6 +78,7 @@ impl SnapshotProducer<'_> {
         writer: ManifestWriter,
         first_row_id: Option<i64>,
     ) -> Result<String, String> {
+        let writer = writer.with_compression(self.manifest_compression);
         let bytes = writer.to_avro_bytes_v2()?;
         let (location, object_path) = self.manifest_location();
         let entries = writer.entries().cloned().collect::<Vec<_>>();
@@ -100,10 +101,12 @@ impl SnapshotProducer<'_> {
         metadata: &ManifestMetadata,
         delete_files: &[DataFile],
     ) -> Result<Vec<String>, String> {
-        let data_sequence_number = self.added_data_sequence_number();
         let key = format!(
-            "{:?}/{}/{data_sequence_number:?}",
-            metadata.format_version, metadata.schema_id
+            "{:?}/{}/{:?}/{:?}",
+            metadata.format_version,
+            metadata.schema_id,
+            self.added_sequence_number(&ManifestContentType::Data),
+            self.added_sequence_number(&ManifestContentType::Deletes),
         );
         if let Some((cached, locations)) = &statement.new_manifests
             && cached == &key
@@ -116,8 +119,7 @@ impl SnapshotProducer<'_> {
             (ManifestContentType::Data, self.added_data_files.as_slice()),
             (ManifestContentType::Deletes, delete_files),
         ] {
-            let data_sequence_number =
-                data_sequence_number.filter(|_| content == ManifestContentType::Data);
+            let data_sequence_number = self.added_sequence_number(&content);
             for (metadata, files) in
                 super::snapshot::manifest_inputs(metadata, &self.partition_specs, files, content)?
             {

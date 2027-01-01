@@ -42,18 +42,19 @@ calling it fails as not supported.
 
 ## Aggregate functions
 
-`any`, `any_value`, `approx_count_distinct`, `array_agg`, `avg`, `bit_and`, `bit_or`, `bit_xor`,
-`bitmap_and_agg`, `bitmap_construct_agg`, `bitmap_or_agg`, `bool_and`, `bool_or`, `collect_list`,
-`collect_set`, `corr`, `count`, `count_if`, `covar_pop`, `covar_samp`, `every`, `first`,
-`first_value`, `grouping`, `grouping_id`, `histogram_numeric`, `kurtosis`, `last`, `last_value`,
-`listagg`, `max`, `max_by`, `mean`, `median`, `min`, `min_by`, `percentile`, `regr_avgx`,
-`regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`,
-`regr_syy`, `skewness`, `some`, `std`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`,
-`try_avg`, `try_sum`, `var_pop`, `var_samp`, `variance`
+`any`, `any_value`, `array_agg`, `avg`, `bit_and`, `bit_or`, `bit_xor`, `bitmap_and_agg`,
+`bitmap_construct_agg`, `bitmap_or_agg`, `bool_and`, `bool_or`, `collect_list`, `collect_set`,
+`corr`, `count`, `count_if`, `covar_pop`, `covar_samp`, `every`, `first`, `first_value`, `grouping`,
+`grouping_id`, `histogram_numeric`, `kurtosis`, `last`, `last_value`, `listagg`, `max`, `max_by`,
+`mean`, `median`, `min`, `min_by`, `percentile`, `regr_avgx`, `regr_avgy`, `regr_count`,
+`regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `skewness`, `some`,
+`std`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`, `try_avg`, `try_sum`, `var_pop`,
+`var_samp`, `variance`
 
 | Function | Status | Notes |
 |---|---|---|
 | `measure` | Not implemented | Spark's metric view measures. |
+| `approx_count_distinct` | Stable | The estimate has a relative error of 0.8%, whatever error above that the second argument allows. With a lower one the count is exact. |
 | `approx_percentile`, `percentile_approx` | Stable | Matches Spark exactly for groups of up to `1 / (2 * relative error)` values. Larger groups use a t-digest: within the same error, but not always Spark's values. [`spark.lakeserve.sql.exactSparkCompatibility`](sql-settings.md) selects Spark's algorithm. |
 | `percentile_cont`, `percentile_disc` | Stable | Not as window functions (with `OVER`). `percentile_cont` rejects interval input. |
 | `mode` | Stable | Year-month interval input is rejected. Without `deterministic`, a tie returns the value Spark returns when it reads the rows as one partition. |
@@ -308,7 +309,7 @@ As in Spark, comparison and logical operators are listed as functions.
 | Function | Status | Notes |
 |---|---|---|
 | `current_path`, `java_method`, `reflect`, `try_reflect` | Not implemented | Spark's SQL path, and calls of JVM methods. |
-| `from_avro`, `to_avro`, `schema_of_avro`, `from_protobuf`, `to_protobuf` | Not implemented | Avro files are not supported as a data source either ([Avro](sql-data-sources.md#avro)). |
+| `from_avro`, `to_avro`, `schema_of_avro`, `from_protobuf`, `to_protobuf` | Not implemented | [Avro files](sql-data-sources.md#avro) can be read and written. |
 | `try_aes_encrypt` | Stable | Lakeserve extension: `aes_encrypt` that returns NULL instead of failing. |
 | `version` | Stable | Returns the Lakeserve version. |
 

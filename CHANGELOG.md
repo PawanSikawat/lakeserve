@@ -38,6 +38,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   for inputs of `UNION` with different numbers of columns have Spark's messages and conditions. That
   of a missing column proposes similar ones.
 
+- Syntax errors have Spark's condition `PARSE_SYNTAX_ERROR` and say at which line and position they
+  are. They gave offsets in the text.
+
 - Values of different types that a function, `CASE`, an array, a map or a set operation puts together
   get the type that Spark gives them. With ANSI mode a string beside a number is read as that number:
   `array(1, '2')` is an `array<bigint>` and was an `array<string>`, and `SELECT 1 UNION ALL SELECT '2'`
@@ -151,6 +154,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `nullifzero` or `-x`, converts as `CAST` does: `sum('4d')` is 4.0 and failed before. A string that
   does not convert fails with `CAST_INVALID_INPUT`. Without ANSI mode, `try_add('4d', 1)` is 5.0,
   and was NULL.
+
+- A computed column without an alias is named as in Spark: `a IS NULL` is `(a IS NULL)` and was
+  `is_null`, `s LIKE 'x%'` is `s LIKE x%`, and a window function names its window with the frame that
+  holds when none is written, as in `sum(a) OVER (PARTITION BY b ROWS BETWEEN UNBOUNDED PRECEDING AND
+  UNBOUNDED FOLLOWING)`. The same goes for `BETWEEN`, subqueries, `FILTER`, lambdas, fields of
+  structs, intervals and arguments that a function adds. A query that refers to such a column of a
+  subquery by its old name needs the new one; an alias avoids that.
 
 - The column of a cast of a cast is named as in Spark: `CAST(CAST(s AS INT) AS BIGINT)`, and `s`
   before. The cast of a column still has the column's name.
@@ -318,18 +328,53 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A column of `VALUES` has the type that its values have in common in Spark, as the results of `UNION`
+  and `coalesce` have: DOUBLE for DOUBLE and DECIMAL values, where it was a DECIMAL that could overflow.
+  `map('a', 1)` and `map('b', 2L)` make a map of BIGINT and not of INT.
+- A DATE is not compared with a number: `d > 20240101` compared it with the day 20240101 after 1970, and
+  was always false. Spark refuses it. Without ANSI mode, `true = 1` works.
+- The default of `lag` and `lead` is cast to the type of the values as `CAST` does, and a DATE for
+  numbers is refused, where its days since 1970 were returned.
+
+- `SHOW DATABASES`, `SHOW VIEWS`, `SHOW COLUMNS` and `SHOW CATALOGS` have the columns that they have in
+  Spark: `namespace`; `namespace`, `viewName` and `isTemporary`; `col_name`; and `catalog`. They had
+  those of `spark.catalog.listDatabases()` and its like, so that programs that read the columns by name
+  failed.
+- `DESCRIBE TABLE` tells how a table is partitioned without `EXTENDED` too, and shows the transforms of
+  an Iceberg table, such as `days(ts)`, where it listed `ts` as a partition column.
+- `SHOW TABLE EXTENDED` shows the schema as the tree that Spark makes, with its type names and nested
+  fields. The comment of a table that a query created is its `Comment` and no longer one of its
+  properties, there and in `DESCRIBE TABLE EXTENDED`.
+- Without `spark.sql.warehouse.dir`, tables are in the absolute path of `spark-warehouse`. An Iceberg
+  table could not be created there, as its location has to be absolute.
+
 - A temporary view shows what its tables have now, as in Spark. A view of an Iceberg table, or of its
   metadata such as `t.snapshots`, kept showing the snapshot of when the view was created, and a view
   of any dropped table could still be read. A view keeps its columns when a table gets more; if one
   that it reads is gone or has another type, its queries fail with Spark's
   `INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION`.
 
+- Iceberg tables whose manifests are compressed with zstd or snappy, as
+  `write.manifest.compression-codec` makes other engines write them, can be read. Every query of one
+  failed with `Codec 'zstandard' is not supported/enabled`.
+
 - Parquet, CSV and JSON tables partitioned by a DOUBLE, DECIMAL or TIMESTAMP column have Spark's
   names for the directories, such as `x=1.0`.
+
+- Procedures on Iceberg tables and `ALTER TABLE` of a table read by its path follow the table's
+  `commit.retry.*` properties when another writer commits first, and wait between their attempts.
+  They tried five times without waiting, which a busy table could refuse every time.
 
 - `INSERT INTO t VALUES ...` into an Iceberg table works on a server without a configured catalog. It
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.
+
+- A condition guards those after it, as in Spark: `WHERE b <> 0 AND a / b > 1`, `b = 0 OR a / b > 1`
+  and `s <> 'x' AND CAST(s AS INT) > 1` no longer fail for the rows that the first condition already
+  decides. They failed with a division by zero or an invalid cast unless it left few rows.
+
+- `INSERT` of rows with a NULL in a partition column works for Parquet, CSV and JSON tables. It
+  failed.
 
 - `lakeserve install --data-dir DIR` with a relative `DIR` writes its absolute path into the
   service. The service starts in another directory (`/` under launchd, the home directory under
@@ -610,6 +655,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `date_trunc`, `sha2`, `encode`, `decode` and `variant_get` accept a column for the unit, length,
   character set or path. `sha2` with another length is NULL.
 
+- `DataFrame.replace` compares numbers as Spark does: `replace(1.5, 9)` also replaced every 1 in columns
+  of integers. Replacing NaN, or a number that a column cannot hold, no longer fails, and
+  `replace` and `fillna` cast the new value as `CAST` does.
+
 - One value that `try_to_binary` could not read made it return NULL for every row of its batch.
 
 - `to_number` and `try_to_number` check the text against the format as Spark does, and return the
@@ -872,12 +921,22 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
-
-
+- `ALTER TABLE ... ADD PARTITION`, `DROP PARTITION` and `PARTITION ... RENAME TO PARTITION`, and
+  `TRUNCATE TABLE ... PARTITION`, for tables of files. `DROP`, `RENAME` and `TRUNCATE` need a managed
+  table: the partitions of an external table are the directories that it has files in, and its files
+  are not deleted.
 - `SHOW PARTITIONS t`, also with `PARTITION (p = 1)`, and `catalog.listPartitions` list the partitions
   of a table of files. `MSCK REPAIR TABLE t`, `ALTER TABLE t RECOVER PARTITIONS` and
   `catalog.recoverPartitions` work too. A table has the partitions of its directories, so these
   only make it look for files again, which `REFRESH TABLE` now does as well.
+- [Avro files](docs/sql-data-sources.md#avro) can be read and written, with the types, the options and
+  the schemas that Spark gives them: `read_avro('events/*.avro')`, `CREATE TABLE ... USING avro` and
+  `spark.read.format("avro")`. They were refused.
+
+- Iceberg writes follow `write.manifest.compression-codec` and `write.manifest.compression-level`.
+  Manifests of tables that set no codec stay uncompressed, which is fastest to read. With
+  `write.summary.partition-limit`, the summary of a snapshot that changes no more partitions than that
+  says what it adds to each of them and removes from it.
 - Iceberg writes take `snapshot-property.<key>` as an option or, for a whole session, as
   `spark.sql.iceberg.snapshot-property.<key>`, and add it to the snapshot's summary. The session
   settings `spark.sql.iceberg.distribution-mode`, `compression-codec`, `compression-level`,
@@ -887,6 +946,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `write.wap.enabled=true`, which refused every write: `spark.wap.branch` sends reads and writes to a
   branch, `spark.wap.id` stages a write's snapshot, and `publish_changes` and `cherrypick_snapshot`
   publish one.
+- Iceberg writes follow `write.delete.parquet.*` for the codec, level and sizes of position delete
+  files, `write.parquet.stats-enabled.column.<name>` and `write.parquet.bloom-filter-ndv.column.<name>`.
+  They were ignored: delete files always had the settings of data files.
+
 - `table.branch_<name>` reads and writes an [Iceberg branch](docs/iceberg.md#branches): `INSERT`,
   `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` commit to it and leave `main` alone,
   as does a DataFrame write with the option `branch`. `table.tag_<name>`, `table.snapshot_id_<id>` and
@@ -955,6 +1018,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   The rows have to share the string in memory, as those of a dictionary-encoded Parquet page do.
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
+
+- `approx_count_distinct(x, error)` takes the relative error that the estimate may have, also as a
+  window function and in the DataFrame API, and counts `FLOAT` and `DOUBLE` values. Both were refused.
+  The estimate has an error of 0.8%; a count that is to be closer is exact.
 
 - `approxQuantile` and `freqItems` of a DataFrame over
   [Spark Connect](docs/spark-connect.md). The quantiles are exact when the error asked for is 0.
@@ -1064,6 +1131,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `CALL system.add_files` lists existing Parquet files in an [Iceberg table](docs/iceberg.md#add_files)
   without copying them, with partitions from their directories. It was refused.
+
+- Iceberg's `rewrite_position_delete_files` procedure, with its `options` and `where`. It replaces the
+  many small delete files that merge-on-read writes leave with few, drops the deletes from data files
+  that are gone, and turns those of a table upgraded to format version 3 into deletion vectors.
 
 - `CALL system.rewrite_manifests` for Iceberg tables lists the files of the current snapshot in fewer,
   larger manifests, ordered by partition, so that queries read less metadata. It was refused.

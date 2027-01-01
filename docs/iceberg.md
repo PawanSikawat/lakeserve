@@ -230,6 +230,7 @@ commits a write, and an invalid value is an error.
 | `write.update.distribution-mode` | `hash` | The same for `UPDATE`. | Stable |
 | `write.merge.distribution-mode` | see below | The same for `MERGE`. Unset: `hash` if partitioned. Copy-on-write on an unpartitioned table uses the insert rule. | Stable |
 | `write.spark.fanout.enabled` | [automatic](#buffered-writes) | `true` keeps files open across partitions. `false` requests clustering. The `fanout-enabled` write option takes precedence. | Stable |
+| `write.delete.parquet.compression-codec`, `write.delete.parquet.compression-level`, `write.delete.parquet.row-group-size-bytes`, `write.delete.parquet.page-size-bytes`, `write.delete.parquet.page-row-limit`, `write.delete.parquet.dict-size-bytes` | the same setting of data files | The Parquet settings of version 2 position delete files. | Stable |
 | `write.parquet.compression-codec` | `zstd` | `zstd`, `snappy`, `gzip`, `lz4` or `uncompressed` (`none`). `CREATE TABLE` sets `zstd` on new tables. | Stable |
 | `write.parquet.compression-level` | `3` for zstd | Level of `zstd` or `gzip`. An explicit level overrides [adaptive level selection](#buffered-writes). | Stable |
 | `write.parquet.row-group-size-bytes` | `128 MiB` (134217728) | Most bytes in a row group of a data file. | Stable |
@@ -238,7 +239,9 @@ commits a write, and an invalid value is an error.
 | `write.parquet.dict-size-bytes` | `2 MiB` (2097152), `32 KiB` for some strings when building text indexes | Size limit of a column chunk's dictionary page. Beyond it, the column falls back to plain values. | Stable |
 | `write.parquet.bloom-filter-enabled.column.<name>` | unset | `true` writes a Bloom filter for the column (dotted path for a nested field). `false` excludes it from the default filters. See [Bloom filters](#bloom-filters). | Stable |
 | `write.parquet.bloom-filter-fpp.column.<name>` | `0.01` | False positive probability of the column's filter, above 0 and below 1. | Stable |
+| `write.parquet.bloom-filter-ndv.column.<name>` | unset | Distinct values of the column in a row group, by which its filter is sized, up to `write.parquet.bloom-filter-max-bytes`. Unset: by the values written. | Stable |
 | `write.parquet.bloom-filter-max-bytes` | `1 MiB` (1048576) | Most bytes of one column's filter in one row group. | Stable |
+| `write.parquet.stats-enabled.column.<name>` | `true` | `false` leaves the statistics of a column (dotted path for a nested field) out of data files, and its bounds and NULL counts out of manifests. Filters on the column then skip no files or row groups. Renamed with its column. | Stable |
 | `write.parquet.shred-variants` | `false` | Writes `variant` columns shredded, with a schema inferred from the first rows. The `shred-variants` write option overrides it. | Experimental |
 | `write.parquet.variant-inference-buffer-size` | `100` | Rows buffered to infer the shredding schema. The `variant-inference-buffer-size` write option overrides it. | Experimental |
 | `write.metadata.metrics.default` | `truncate(16)` | Column metrics kept in manifests: `none`, `counts`, `full` or `truncate(N)`. An invalid value is logged and the default used. | Stable |
@@ -251,6 +254,9 @@ commits a write, and an invalid value is an error.
 | `write.metadata.compression-codec` | `none` | `none` or `gzip` (written as `.gz.metadata.json`) for new metadata files. | Stable |
 | `write.metadata.previous-versions-max` | `100` | Earlier metadata files kept in the metadata log. | Stable |
 | `write.metadata.delete-after-commit.enabled` | `false` | `true` deletes the metadata files a commit drops from the metadata log. | Stable |
+| `write.manifest.compression-codec` | `uncompressed` | `uncompressed`, `gzip`, `zstd` or `snappy` for new manifests. Manifests and manifest lists of each of these are read, whatever the property says. Iceberg's default is `gzip`; a manifest takes a third less space in it and a fifth longer to read. Manifest lists are not compressed. | Stable |
+| `write.manifest.compression-level` | fastest for `gzip`, `1` for `zstd` | Level of `gzip` (0 to 9) or `zstd` (1 to 22). | Stable |
+| `write.summary.partition-limit` | `0` | A snapshot that changes at most this many partitions describes what it adds to and removes from each of them in its summary, as `partitions.<path>`. | Stable |
 | `commit.retry.num-retries` | `4` | Retries after a commit conflict. | Stable |
 | `commit.retry.min-wait-ms` | `100` | First wait before a retry, doubled each retry, with jitter. | Stable |
 | `commit.retry.max-wait-ms` | `60000` | Longest wait between retries. | Stable |
@@ -265,9 +271,7 @@ commits a write, and an invalid value is an error.
 | `gc.enabled` | `true` | `false` makes `expire_snapshots` and `DROP TABLE ... PURGE` fail. Set it on a table that shares files with another table. In an `iceberg_local` catalog, `DROP TABLE` without `PURGE` deletes the directory anyway. | Experimental |
 | `write.wap.enabled` | `false` | Whether the table follows `spark.wap.branch` and `spark.wap.id`. See [Write-audit-publish](#write-audit-publish). | Experimental |
 
-`commit.retry.*` applies to writes and to `ALTER TABLE` on tables in a catalog. The snapshot
-procedures (`rollback_to_snapshot` and the others) and `ALTER TABLE` on a path table retry a
-conflict five times without waiting, whatever these properties say.
+`commit.retry.*` applies to writes, to `ALTER TABLE` and to the procedures that commit to a table.
 
 These keys are reserved and not stored as properties: `uuid`, `snapshot-count`,
 `current-snapshot-id`, `current-snapshot-summary`, `current-snapshot-timestamp-ms`,
@@ -286,17 +290,14 @@ Lakeserve stores and ignores these. Other engines apply them as Iceberg defines.
 |---|---|---|---|
 | `write.format.default` | `parquet` | Data file format. Lakeserve always writes Parquet. The value only labels the table in `DESCRIBE`. | Not implemented |
 | `write.delete.format.default` | `parquet` | Delete file format. | Not implemented |
-| `write.parquet.bloom-filter-ndv.column.<name>` | unset | Expected distinct values of a column's Bloom filter. Lakeserve sizes filters from `write.parquet.bloom-filter-max-bytes`. | Not implemented |
-| `write.parquet.stats-enabled.column.<name>` | unset | Whether a column's Parquet statistics are written. Lakeserve writes them for every column. Renamed with its column. | Not implemented |
-| `write.parquet.row-group-check-min-record-count`, `write.parquet.row-group-check-max-record-count` | Iceberg's | Row group size checks. | Not implemented |
-| `write.delete.parquet.*` | Iceberg's | Parquet settings of delete files (row group, page and dictionary size, codec, level, row group checks). | Not implemented |
+| `write.parquet.row-group-check-min-record-count`, `write.parquet.row-group-check-max-record-count`, and both under `write.delete.parquet` | Iceberg's | Row group size checks. | Not implemented |
+| `write.parquet.page-version`, `write.delete.parquet.page-version` | `v1` | Version of data pages. Lakeserve writes version 1. | Not implemented |
 | `write.avro.*`, `write.delete.avro.*` | Iceberg's | Avro data and delete files. | Not implemented |
 | `write.orc.*`, `write.delete.orc.*` | Iceberg's | ORC data and delete files. | Not implemented |
-| `write.manifest.compression-codec`, `write.manifest.compression-level`, `write.manifest-lists.enabled` | Iceberg's | Manifest file compression. | Not implemented |
+| `write.manifest-lists.enabled` | `true` | Whether a version 1 snapshot has a manifest list. Lakeserve always writes one. | Not implemented |
 | `write.metadata.path` | `<table location>/metadata` | Where metadata files are written. | Not implemented |
 | `write.object-storage.path` | unset | Older name of a data location. Writes of a table with `write.object-storage.enabled` fail if it is set, as in Iceberg. Use `write.data.path`. | Not implemented |
 | `write.location-provider.impl` | unset | Custom location provider. | Not implemented |
-| `write.summary.partition-limit` | `0` | Partition summaries in snapshot summaries. | Not implemented |
 | `write.upsert.enabled` | `false` | Upsert writes. | Not implemented |
 | `write.spark.accept-any-schema`, `write.spark.auto-schema-evolution.enabled`, `write.spark.advisory-partition-size-bytes` | Iceberg's | Spark write behaviour. Use the `mergeSchema` write option for schema evolution. | Not implemented |
 | `commit.status-check.num-retries`, `commit.status-check.min-wait-ms`, `commit.status-check.max-wait-ms`, `commit.status-check.total-timeout-ms` | Iceberg's | Checks of an unknown commit outcome. | Not implemented |
@@ -976,6 +977,7 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
 | `materialize_index` | `table`, `index_name`, `where`, `max_files`, `max_bytes`, `dry_run`, `verify` (first two required) | [Builds missing text indexes](#materializing-an-index) for a bounded batch of Parquet files. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
+| `rewrite_position_delete_files` | `table`, `options`, `where` (all but `table` optional) | Replaces the position delete files of the current snapshot with few files of the same deletes, in one `replace` snapshot. See [`rewrite_position_delete_files`](#rewrite_position_delete_files). Returns `rewritten_delete_files_count`, `added_delete_files_count`, `rewritten_bytes_count`, `added_bytes_count`. | Experimental |
 | `add_files` | `table`, `source_table`, `partition_filter`, `check_duplicate_files`, `parallelism` (first two required) | Lists existing Parquet files in the table, without moving or rewriting them. See [`add_files`](#add_files). Returns `added_files_count`, `changed_partition_count`. | Experimental |
 | `rewrite_manifests` | `table`, `use_caching`, `spec_id`, `sort_by` (all but `table` optional) | Lists the files of the current snapshot in new manifests of about `commit.manifest.target-size-bytes`, ordered by their partitions, in one `replace` snapshot. It rewrites the manifests of the partition spec `spec_id` (default the table's current one) and orders by the partition fields `sort_by` first. Files keep their sequence numbers and row IDs. With nothing to improve, it adds no snapshot. `use_caching` has no effect. Returns `rewritten_manifests_count`, `added_manifests_count`. | Experimental |
 | `register_table` | `table`, `metadata_file` | Creates `table` in the catalog from the metadata file of an Iceberg table in storage, such as one whose catalog entry was dropped. See [`register_table`](#register_table). Returns `current_snapshot_id`, `total_records_count`, `total_data_files_count`. | Experimental |
@@ -984,8 +986,6 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 
 These procedures are Not implemented:
 
-- `rewrite_position_delete_files` fails with an error pointing to Spark or the catalog's table
-  optimizers.
 - `migrate`, `snapshot`, `compute_partition_stats` and `rewrite_table_path` are rejected.
 
 Any other name in the `system` namespace is an unknown procedure.
@@ -1157,6 +1157,31 @@ Lakeserve deletes files only in these cases, and when it drops a table in an
 During `PURGE`, a file that cannot be deleted stays, with a warning in the server log, and the
 statement succeeds. Everything the current snapshots reach must be readable. Missing manifests and
 manifest lists that only earlier metadata names (as after `expire_snapshots`) are skipped.
+
+### `rewrite_position_delete_files`
+
+```sql
+CALL spark_catalog.system.rewrite_position_delete_files(
+  table => 'events',
+  options => map('min-input-files', '2'),
+  where => 'day = 20261201');
+```
+
+Merge-on-read `DELETE`, `UPDATE` and `MERGE` leave small delete files, which every read of their
+partition opens. The call replaces them, as Iceberg's Spark procedure does, and leaves data files
+alone. To apply the deletes to the data as well, call [`rewrite_data_files`](#rewrite_data_files).
+
+- Files are selected and grouped by partition with the sizing options of `rewrite_data_files`, from
+  `target-file-size-bytes` to `max-concurrent-file-group-rewrites`. The target defaults to
+  `write.delete.target-file-size-bytes`.
+- `where` selects partitions. A condition on other columns selects them all.
+- `write.delete.granularity` decides whether a new file holds the deletes of one data file (`file`,
+  the default) or of a partition (`partition`).
+- Deletes from data files that are no longer in the table are dropped.
+- In format version 3, deletion vectors need no rewrite. The Parquet delete files of a table that
+  was upgraded become deletion vectors, those of a partition all at once.
+- Equality delete files stay as they are.
+- If another commit replaces some of the files meanwhile, the call starts over, at most three times.
 
 ### Snapshot expiry
 

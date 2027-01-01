@@ -37,8 +37,10 @@ mod tests {
 
     mod add_files;
     mod aggregate_arguments;
+    mod approx_distinct;
     mod arguments_by_name;
     mod array_items;
+    mod avro_files;
 
     mod altered_views;
     mod batch_shapes;
@@ -47,8 +49,10 @@ mod tests {
     mod case_nullability;
     mod cast_functions;
     mod casts_of_nested_values;
+    mod catalog_statements;
     mod changelog_view;
     mod column_groups;
+    mod column_names;
     mod common_types;
     mod computed_nans;
     mod constant_lambdas;
@@ -84,7 +88,9 @@ mod tests {
     mod iceberg_changes;
     mod incremental_reads;
 
+    mod guarded_conditions;
     mod having_conditions;
+    mod inline_tables;
     mod insert;
     mod insert_into_several_tables;
     mod insert_partition;
@@ -99,6 +105,7 @@ mod tests {
     mod listing_reads;
     mod live_views;
     mod local_drop;
+    mod manifest_settings;
     mod map_fields;
     mod materialize_index;
     mod math_edges;
@@ -119,6 +126,7 @@ mod tests {
 
     mod modes;
 
+    mod parquet_settings;
     mod partition_overwrite;
     mod pivoting;
     mod pivots_after_aliases;
@@ -132,6 +140,7 @@ mod tests {
     mod rewrite_data_files;
     mod rewrite_manifests;
     mod rewrite_memory;
+    mod rewrite_position_deletes;
     mod sentences;
 
     mod row_samples;

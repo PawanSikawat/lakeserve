@@ -24,6 +24,8 @@ use crate::datasource::scan::snapshot_files::{
 };
 use crate::io::StoreContext;
 use crate::operation_metrics::IcebergOperation;
+use crate::operations::write::partition::build_partition_dir;
+use crate::spec::avro_utils::MetadataCompression;
 use crate::spec::manifest::ManifestEntry;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::{
@@ -189,6 +191,8 @@ pub enum SnapshotUpdateKind {
     RewriteDataFiles,
     /// `rewrite_manifests`: the same files, listed in other manifests.
     RewriteManifests,
+    /// `rewrite_position_delete_files`: replaces delete files with others of the same deletes.
+    RewriteDeleteFiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +235,9 @@ impl SnapshotUpdateKind {
     ) -> Operation {
         match self {
             Self::Truncate => Operation::Delete,
-            Self::RewriteDataFiles | Self::RewriteManifests => Operation::Replace,
+            Self::RewriteDataFiles | Self::RewriteManifests | Self::RewriteDeleteFiles => {
+                Operation::Replace
+            }
             Self::FastAppend => Operation::Append,
             Self::FullOverwrite => Operation::Overwrite,
             Self::RowDelta if changes.adds_data_files() && !changes.adds_delete_files() => {
@@ -293,7 +299,13 @@ pub struct SnapshotProducer<'a> {
     /// The data sequence number of the added data files, if not the new snapshot's: that of
     /// the snapshot a rewrite read, so that deletes committed since still apply to its rows.
     added_data_sequence_number: Option<i64>,
+    /// The data sequence number of the added delete files, if not the new snapshot's: that of
+    /// the newest delete file that they replace.
+    added_delete_sequence_number: Option<i64>,
     manifest_merge: super::manifest_merge::ManifestMergeConfig,
+    pub(super) manifest_compression: MetadataCompression,
+    /// The most partitions whose changes the summary describes one by one.
+    partition_summary_limit: usize,
     /// The manifests to rewrite, rather than to merge.
     manifest_rewrite: Option<super::manifest_rewrite::ManifestRewrite>,
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
@@ -442,7 +454,10 @@ impl<'a> SnapshotProducer<'a> {
             row_lineage_start_row_id: None,
             dynamic_partition_overwrite: false,
             added_data_sequence_number: None,
+            added_delete_sequence_number: None,
             manifest_merge: Default::default(),
+            manifest_compression: Default::default(),
+            partition_summary_limit: 0,
             manifest_rewrite: None,
             action_summary_properties: Default::default(),
             statistics: None,
@@ -464,13 +479,15 @@ impl<'a> SnapshotProducer<'a> {
         self
     }
 
-    /// Reads how the snapshot merges manifests from the table properties.
+    /// Reads how the snapshot writes its manifests and summary from the table properties.
     pub fn with_table_properties(
         mut self,
         properties: &std::collections::HashMap<String, String>,
     ) -> Result<Self, String> {
         self.manifest_merge =
             super::manifest_merge::ManifestMergeConfig::from_properties(properties)?;
+        self.manifest_compression = MetadataCompression::of_manifests(properties)?;
+        self.partition_summary_limit = super::summary::partition_limit(properties)?;
         Ok(self)
     }
 
@@ -517,8 +534,19 @@ impl<'a> SnapshotProducer<'a> {
         self
     }
 
-    pub(super) fn added_data_sequence_number(&self) -> Option<i64> {
-        self.added_data_sequence_number
+    /// Gives the added delete files the data sequence number `sequence_number` rather than the
+    /// new snapshot's, so that they delete no row that was written since.
+    pub(crate) fn with_added_delete_sequence_number(mut self, sequence_number: i64) -> Self {
+        self.added_delete_sequence_number = Some(sequence_number);
+        self
+    }
+
+    /// The data sequence number of the added files of `content`, if not the new snapshot's.
+    pub(super) fn added_sequence_number(&self, content: &ManifestContentType) -> Option<i64> {
+        match content {
+            ManifestContentType::Data => self.added_data_sequence_number,
+            ManifestContentType::Deletes => self.added_delete_sequence_number,
+        }
     }
 
     pub fn with_added_delete_files(mut self, delete_files: Vec<DataFile>) -> Self {
@@ -859,6 +887,15 @@ impl<'a> SnapshotProducer<'a> {
 
         let previous_summary = parent_snapshot.map(Snapshot::summary);
         let mut summary = metrics.summary(operation, previous_summary);
+        summary =
+            metrics.describe_partitions(summary, self.partition_summary_limit, |id, partition| {
+                let spec = (self
+                    .partition_specs
+                    .iter()
+                    .chain([&metadata.partition_spec]))
+                .find(|spec| spec.spec_id() == id)?;
+                build_partition_dir(&spec.into(), &metadata.schema, partition).ok()
+            });
         if self.dynamic_partition_overwrite {
             summary = summary.with_property("replace-partitions", "true");
         }

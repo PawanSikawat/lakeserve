@@ -144,7 +144,11 @@ impl CommandPlan {
                 | CommandNode::DescribeQuery { .. }
                 | CommandNode::DescribeTable { .. }
                 | CommandNode::ShowCreateTable { .. }
+                | CommandNode::ShowDatabases { .. }
+                | CommandNode::ShowCatalogs { .. }
                 | CommandNode::ShowTables { .. }
+                | CommandNode::ShowViews { .. }
+                | CommandNode::ShowColumns { .. }
                 | CommandNode::ShowPartitions { .. }
         )
     }
@@ -156,6 +160,7 @@ impl CommandPlan {
             CommandNode::WithRelations { root, .. } => root.has_no_result(),
             CommandNode::WithParameters { input, .. } => input.has_no_result(),
             CommandNode::AlterDatabase { .. }
+            | CommandNode::AlterPartitions { .. }
             | CommandNode::AlterTable { .. }
             | CommandNode::AlterView { .. }
             | CommandNode::CacheTable { .. }
@@ -489,9 +494,23 @@ pub enum CommandNode {
         table: ObjectName,
         property: Option<String>,
     },
+    ShowDatabases {
+        qualifier: Option<ObjectName>,
+        pattern: Option<String>,
+    },
+    ShowCatalogs {
+        pattern: Option<String>,
+    },
     ShowTables {
         database: Option<ObjectName>,
         pattern: Option<String>,
+    },
+    ShowViews {
+        database: Option<ObjectName>,
+        pattern: Option<String>,
+    },
+    ShowColumns {
+        table: ObjectName,
     },
     ShowTableExtended {
         database: Option<ObjectName>,
@@ -554,6 +573,11 @@ pub enum CommandNode {
         /// The query for `CREATE TABLE ... AS SELECT ...` (CTAS) statements.
         query: Box<QueryPlan>,
     },
+    /// `ALTER TABLE ... PARTITION`.
+    AlterPartitions {
+        table: ObjectName,
+        operation: PartitionOperation,
+    },
     /// The statement is named in errors.
     RecoverPartitions {
         table: ObjectName,
@@ -562,7 +586,7 @@ pub enum CommandNode {
     ShowPartitions {
         table: ObjectName,
         /// The values of some partition columns, to show only partitions that have them.
-        partition: Vec<(Identifier, Option<Expr>)>,
+        partition: PartitionValues,
     },
     IsCached {
         table: ObjectName,
@@ -648,6 +672,8 @@ pub enum CommandNode {
     },
     TruncateTable {
         table: ObjectName,
+        /// The values of some partition columns, to empty only partitions that have them.
+        partition: PartitionValues,
     },
     CreateView {
         view: ObjectName,
@@ -1820,6 +1846,27 @@ pub struct Delete {
     pub table: ObjectName,
     pub table_alias: Option<Identifier>,
     pub condition: Option<ExprWithSource>,
+}
+
+/// The values that a `PARTITION` clause gives for partition columns.
+pub type PartitionValues = Vec<(Identifier, Option<Expr>)>;
+
+/// What `ALTER TABLE` does to partitions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum PartitionOperation {
+    Add {
+        /// The partitions, each with its location if that is given.
+        partitions: Vec<(PartitionValues, Option<String>)>,
+    },
+    Drop {
+        partitions: Vec<PartitionValues>,
+        if_exists: bool,
+    },
+    Rename {
+        from: PartitionValues,
+        to: PartitionValues,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
