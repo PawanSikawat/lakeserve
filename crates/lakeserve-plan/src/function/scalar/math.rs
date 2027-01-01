@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit, i256};
-use datafusion::arrow::error::ArrowError;
 use datafusion::functions::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{
@@ -590,13 +589,9 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors (fast path, better error UX).
-    if is_zero_literal(&divisor) {
-        if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::DivideByZero));
-        } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
-        }
+    // In ANSI mode the guard below fails, but only where the value is needed.
+    if is_zero_literal(&divisor) && !function_context.plan_config.ansi_mode {
+        return Ok(Expr::Literal(ScalarValue::Null, None));
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
@@ -677,13 +672,9 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors.
-    if is_zero_literal(&divisor) {
-        if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::DivideByZero));
-        } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
-        }
+    // In ANSI mode the guard below fails, but only where the value is needed.
+    if is_zero_literal(&divisor) && !function_context.plan_config.ansi_mode {
+        return Ok(Expr::Literal(ScalarValue::Null, None));
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
@@ -906,15 +897,9 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors.
-    if is_zero_literal(&divisor) {
-        if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::ArithmeticOverflow(
-                "Remainder by zero".to_string(),
-            )));
-        } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
-        }
+    // In ANSI mode the guard below fails, but only where the value is needed.
+    if is_zero_literal(&divisor) && !function_context.plan_config.ansi_mode {
+        return Ok(Expr::Literal(ScalarValue::Null, None));
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
