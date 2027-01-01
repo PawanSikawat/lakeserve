@@ -62,6 +62,7 @@ mod tests {
     mod joined_ranges;
     mod kept_plans;
     mod lateral_joins;
+    mod lateral_views;
     mod listing_reads;
     mod local_drop;
     mod map_fields;
