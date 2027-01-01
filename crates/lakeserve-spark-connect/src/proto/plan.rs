@@ -1596,6 +1596,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                 let sc::RecoverPartitions { table_name } = x;
                 Ok(spec::CommandNode::RecoverPartitions {
                     table: object_name(&table_name)?,
+                    statement: "recoverPartitions()".to_string(),
                 })
             }
             CatType::IsCached(x) => {
@@ -1706,7 +1707,13 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     cascade,
                 })
             }
-            CatType::ListPartitions(_) => Err(SparkError::unsupported("list partitions")),
+            CatType::ListPartitions(x) => {
+                let sc::ListPartitions { table_name } = x;
+                Ok(spec::CommandNode::ShowPartitions {
+                    table: object_name(&table_name)?,
+                    partition: vec![],
+                })
+            }
             CatType::ListViews(x) => {
                 let sc::ListViews { db_name, pattern } = x;
                 Ok(spec::CommandNode::ListViews {

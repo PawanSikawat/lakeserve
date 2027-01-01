@@ -1,6 +1,7 @@
 pub mod input_files;
 mod kept;
 mod partition_types;
+mod partitions;
 pub mod planner;
 pub mod replace;
 pub mod source;
