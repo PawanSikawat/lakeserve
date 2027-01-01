@@ -6,6 +6,7 @@ use lakeserve_execution::options::LakeserveOptions;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
 use crate::resolver::inputs::{PlanInputs, TableRead};
+use crate::resolver::query::Mentions;
 use crate::resolver::state::PlanResolverState;
 
 #[derive(Debug)]
@@ -85,7 +86,9 @@ impl PlanResolver<'_> {
             spec::Plan::Query(query) => {
                 state.read_only_query = true;
                 state.set_max_staleness(self.max_staleness()?);
-                self.look_up_tables_ahead(&query, state).await;
+                let mentions = Mentions::of(&query);
+                state.mention_metadata_columns(mentions.metadata_columns());
+                self.look_up_tables_ahead(mentions, state).await;
                 let plan = self.resolve_query_plan(query, state).await?;
                 let plan = Self::preserve_order_sensitive_aggregate_sorts(plan)?;
                 let plan = Self::remove_empty_input_grand_totals(plan)?;
@@ -124,6 +127,9 @@ impl PlanResolver<'_> {
                 Box::pin(self.resolve_plan_to_run(plan, scope.state())).await
             }
             spec::Plan::Command(command) => {
+                state.mention_metadata_columns(
+                    Mentions::of_command(&command.node).metadata_columns(),
+                );
                 let plan = self.resolve_command_plan(command, state).await?;
                 let plan = Self::preserve_order_sensitive_aggregate_sorts(plan)?;
                 let plan = Self::remove_empty_input_grand_totals(plan)?;
