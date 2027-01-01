@@ -112,6 +112,7 @@ mod tests {
     mod pipe_syntax;
 
     mod overlay;
+    mod partition_types;
 
     mod modes;
 

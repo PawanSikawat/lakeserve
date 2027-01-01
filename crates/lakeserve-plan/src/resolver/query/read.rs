@@ -433,7 +433,7 @@ impl PlanResolver<'_> {
                             bucket_by: bucket_by.clone().map(|x| x.into()),
                             sort_order: sort_by.iter().cloned().map(|x| x.into()).collect(),
                             options,
-                            read_case_sensitive: self.config.case_sensitive,
+                            settings: self.read_settings(),
                         };
                         match lake_relation {
                             Some((relation_provider, relation)) => {
@@ -976,7 +976,7 @@ impl PlanResolver<'_> {
                     items: options.into_iter().collect(),
                 }])
                 .collect(),
-            read_case_sensitive: self.config.case_sensitive,
+            settings: self.read_settings(),
         };
         let data_source = registry.get_data_source(&format)?;
         let recorded = state.inputs.is_some().then(|| info.clone());
