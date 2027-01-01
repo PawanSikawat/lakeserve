@@ -15,7 +15,7 @@ use lakeserve_common_datafusion::variant::is_marked_variant_storage_type;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::state::PlanResolverState;
 
-fn type_name(data_type: &DataType) -> String {
+pub(crate) fn type_name(data_type: &DataType) -> String {
     spark_sql_type(&Field::new("value", data_type.clone(), true))
 }
 
