@@ -313,6 +313,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   timestamps and numbers that do not fit now convert as elsewhere too, and for an `INSERT` with
   `spark.sql.storeAssignmentPolicy = LEGACY`.
 
+- `log` takes one argument, for the natural logarithm, and is NULL if the base is not positive.
+  `factorial` is NULL out of 0 to 20 instead of an error, and takes other numbers and strings.
+  `sign` and `signum` keep the sign of a zero.
+
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
   THEN p ELSE q END, b LIMIT 10`.
