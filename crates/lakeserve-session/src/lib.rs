@@ -53,6 +53,7 @@ mod tests {
     mod function_rows;
     mod functions;
     mod functions_below_joins;
+    mod generators_over_aggregates;
     mod grouping_sets;
     mod hexadecimal_numbers;
     mod insert;

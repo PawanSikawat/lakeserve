@@ -339,6 +339,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   with prefixes, entities that a `DOCTYPE` declares are read, and expressions that only later
   versions of XPath have are refused.
 
+- A generator takes the result of an aggregate function without `GROUP BY` as well, as in
+  `SELECT explode(collect_list(x)) FROM t`. Generators with several columns, such as `posexplode`
+  and `inline`, also work over groups.
+
 - One statement that nests deeply or chains many terms can no longer end the server, and with it
   every query and session on it. A condition of about 490 terms joined by `OR` or `AND`, 380
   branches of `UNION ALL`, 140 nested subqueries or 640 chained DataFrame operations overflowed a
