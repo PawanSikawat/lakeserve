@@ -53,6 +53,7 @@ mod tests {
     mod create_table_like;
 
     mod correlated_subqueries;
+    mod csv_file_options;
     mod cte_names;
     mod databases;
     mod date_arithmetic;
@@ -135,6 +136,7 @@ mod tests {
     mod tables;
     mod temporary_view_names;
 
+    mod text_files;
     mod text_of_structs;
     mod text_readers;
     mod time_travel;
