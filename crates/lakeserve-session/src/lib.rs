@@ -68,6 +68,8 @@ mod tests {
     mod math_edges;
     mod merge_on_read;
     mod metadata_cleanup;
+    mod percentile_frequency;
+
     mod overlay;
 
     mod modes;

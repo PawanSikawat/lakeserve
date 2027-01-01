@@ -334,6 +334,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `mode` accepts BINARY and year-month interval values.
 
+- `percentile(value, percentage, frequency)` counts each value as often as its frequency says. It
+  ignored the third argument, and so gave another answer. `percentile` of no percentages is NULL.
+
 - `coalesce`, `nvl`, `nvl2`, `VALUES`, the default of `lag` and `lead`, `concat`, `map_concat`,
   `array_append`, `array_prepend`, `array_insert`, `array_remove`, `array_union`,
   `array_except`, `array_intersect` and `arrays_overlap` accept structs whose field names differ
