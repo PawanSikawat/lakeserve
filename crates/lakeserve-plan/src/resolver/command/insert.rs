@@ -9,6 +9,7 @@ use datafusion_expr::{
 };
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
@@ -25,10 +26,18 @@ use uuid::Uuid;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::command::write::{
-    TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget, quote_table_name,
+    TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget, table_not_found,
 };
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::{AppendSchema, PlanResolver};
+
+/// The partitions that an `INSERT` names with values.
+pub(super) struct StaticPartition {
+    /// Holds for the rows in them.
+    pub condition: Expr,
+    /// Whether the statement gives every partition column a value, and so names one partition.
+    pub whole: bool,
+}
 
 impl PlanResolver<'_> {
     /// Resolves inserts that run one after the other. Each reads its source as it was before the
@@ -108,14 +117,13 @@ impl PlanResolver<'_> {
         mode: spec::InsertMode,
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         if_not_exists: bool,
+        options: Vec<(String, String)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         use spec::InsertMode;
 
         if if_not_exists {
-            return Err(PlanError::todo(
-                "INSERT INTO ... IF NOT EXISTS is not supported",
-            ));
+            check_insert_if_not_exists(&mode, &partition)?;
         }
 
         // Only BY NAME matches the query's column names. The other modes match columns by
@@ -152,10 +160,11 @@ impl PlanResolver<'_> {
 
         // A temporary view created with `USING` is backed by a data source.
         // `INSERT INTO/OVERWRITE` writes to the same location, as Spark treats it as a table.
-        if let Some((source, columns)) = self
+        if let Some((mut source, columns)) = self
             .resolve_temporary_view_insert_target(&table, !partition.is_empty())
             .await?
         {
+            source.options.extend(options);
             return self
                 .resolve_insert_into_temporary_view(
                     input,
@@ -173,6 +182,8 @@ impl PlanResolver<'_> {
             .with_sql_insert()
             .with_mode(mode)
             .with_insert_partition(partition)
+            .unless_partition_exists(if_not_exists)
+            .with_options(options)
             .with_target(WriteTarget::Table {
                 table,
                 column_match,
@@ -184,10 +195,7 @@ impl PlanResolver<'_> {
     pub async fn append_schema(&self, table: &[String]) -> PlanResult<Option<AppendSchema>> {
         let table = spec::ObjectName::from(table.iter().map(String::as_str));
         let Some(info) = self.resolve_table_info(&table).await? else {
-            return Err(PlanError::analysis(format!(
-                "[TABLE_OR_VIEW_NOT_FOUND] The table {} cannot be found",
-                quote_table_name(&table)
-            )));
+            return Err(table_not_found(&table));
         };
         let Some((lakehouse_table, version)) = info
             .lakehouse_table
@@ -234,7 +242,7 @@ impl PlanResolver<'_> {
             options: vec![OptionLayer::TablePropertyList {
                 items: target.properties.clone(),
             }],
-            read_case_sensitive: self.config.case_sensitive,
+            settings: self.read_settings(),
         };
         self.append_source(target)?
             .producer_checkpoint(&self.ctx.state(), info, producer)
@@ -280,12 +288,9 @@ impl PlanResolver<'_> {
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         info: &TableInfo,
         state: &mut PlanResolverState,
-    ) -> PlanResult<(LogicalPlan, WriteColumnMatch, Option<Expr>)> {
+    ) -> PlanResult<(LogicalPlan, WriteColumnMatch, Option<StaticPartition>)> {
         if partition.is_empty() {
             return Ok((input, column_match, None));
-        }
-        if !info.format.eq_ignore_ascii_case("iceberg") {
-            return Err(PlanError::unsupported("PARTITION for non-Iceberg writes"));
         }
         let mut seen = Vec::new();
         let mut static_values = Vec::new();
@@ -396,6 +401,7 @@ impl PlanResolver<'_> {
                 ))
             })
             .reduce(Expr::and);
+        let whole = static_values.len() == info.partition_by.len();
         let expressions = if matches!(column_match, WriteColumnMatch::ByPosition) {
             let mut input_columns = input.schema().columns().into_iter();
             let mut expressions = Vec::new();
@@ -431,7 +437,8 @@ impl PlanResolver<'_> {
         let input = LogicalPlanBuilder::new(input)
             .project(expressions)?
             .build()?;
-        Ok((input, column_match, condition))
+        let partition = condition.map(|condition| StaticPartition { condition, whole });
+        Ok((input, column_match, partition))
     }
 
     /// Maps the `OVERWRITE` flag of an `INSERT` statement to the write mode for
@@ -494,7 +501,7 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         let TemporaryViewSource { format, options } = source;
         let info = TableInfo {
-            name: quote_table_name(table),
+            name: quoted_name(table.parts()),
             lakehouse_table: None,
             columns,
             default_values: Default::default(),
@@ -516,6 +523,36 @@ impl PlanResolver<'_> {
             .with_options(options);
         self.resolve_write_with_builder(input, builder, state).await
     }
+}
+
+/// Checks that `INSERT ... IF NOT EXISTS` names one partition to write, as Spark's parser does.
+fn check_insert_if_not_exists(
+    mode: &spec::InsertMode,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+) -> PlanResult<()> {
+    use spec::InsertMode;
+
+    let overwrite = match mode {
+        InsertMode::InsertByPosition { overwrite }
+        | InsertMode::InsertByName { overwrite }
+        | InsertMode::InsertByColumns { overwrite, .. } => *overwrite,
+        InsertMode::Replace { .. } => false,
+    };
+    if !overwrite {
+        return Err(PlanError::invalid(
+            "[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: INSERT INTO ... IF NOT EXISTS \
+             is not valid. SQLSTATE: 42601",
+        ));
+    }
+    let dynamic = partition.iter().filter(|(_, value)| value.is_none());
+    let dynamic = dynamic.map(|(name, _)| name.as_ref()).collect::<Vec<_>>();
+    if !dynamic.is_empty() || partition.is_empty() {
+        return Err(PlanError::invalid(format!(
+            "Operation not allowed: IF NOT EXISTS with dynamic partitions: {}",
+            dynamic.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 fn is_partition_literal(value: &spec::Expr) -> bool {

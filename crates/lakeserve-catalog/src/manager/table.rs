@@ -2,6 +2,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use datafusion::arrow::datatypes::SchemaRef;
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common_datafusion::catalog::managed::metadata_location_value;
 use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableKind, TableStatus};
 use tokio::time::Instant;
@@ -31,6 +32,16 @@ pub struct ResolvedCatalogTableReference {
 impl ResolvedCatalogTableReference {
     pub fn catalog(&self) -> &str {
         &self.catalog
+    }
+
+    /// The full name: the catalog, the database and the table.
+    pub fn parts(&self) -> Vec<String> {
+        let catalog = std::iter::once(self.catalog.to_string());
+        let database = Vec::<String>::from(self.database.clone());
+        catalog
+            .chain(database)
+            .chain([self.table.to_string()])
+            .collect()
     }
 }
 
@@ -525,17 +536,9 @@ impl CatalogManager {
         }
         match self.get_view(reference).await {
             Ok(x) => Ok(x),
-            Err(CatalogError::NotFound(_, name)) => Err(CatalogError::NotFound(
-                CatalogObject::Table,
-                format!("[TABLE_OR_VIEW_NOT_FOUND] Table or view not found: {name}"),
-            )),
-            Err(CatalogError::NotSupported(_)) => Err(CatalogError::NotFound(
-                CatalogObject::Table,
-                format!(
-                    "[TABLE_OR_VIEW_NOT_FOUND] Table or view not found: {}",
-                    reference.last().map(AsRef::as_ref).unwrap_or("<unknown>")
-                ),
-            )),
+            Err(CatalogError::NotFound(..) | CatalogError::NotSupported(_)) => Err(
+                CatalogError::NotFound(CatalogObject::Table, quoted_name(reference)),
+            ),
             Err(e) => Err(e),
         }
     }

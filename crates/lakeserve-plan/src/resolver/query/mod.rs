@@ -12,7 +12,7 @@ use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{FieldInfo, PlanResolverState};
 
 mod aggregate;
 mod alias;
@@ -28,6 +28,9 @@ mod lookahead;
 mod misc;
 mod missing_input;
 mod na;
+mod nearest_join;
+mod observe;
+mod parse;
 mod pivoting;
 mod project;
 pub(crate) mod read;
@@ -37,7 +40,9 @@ mod sample;
 mod set_op;
 mod sort;
 mod stat;
+mod stored_view;
 mod time_travel;
+mod transpose;
 mod udf;
 mod udtf;
 mod values;
@@ -45,6 +50,7 @@ mod window;
 mod with_relations;
 
 pub(super) use cte::{CteInfo, CteKind, CteName};
+pub(in crate::resolver) use lookahead::Mentions;
 pub(super) use missing_input::{MissingInputBoundaries, MissingInputResolution};
 
 impl PlanResolver<'_> {
@@ -104,6 +110,10 @@ impl PlanResolver<'_> {
                 self.resolve_query_filter(*input, condition, state).await?
             }
             QueryNode::Join(join) => self.resolve_query_join(join, state).await?,
+            QueryNode::AsOfJoin(join) => self.resolve_query_as_of_join(*join, state).await?,
+            QueryNode::NearestByJoin(join) => {
+                self.resolve_query_nearest_by_join(join, state).await?
+            }
             QueryNode::SetOperation(op) => self.resolve_query_set_operation(op, state).await?,
             QueryNode::UnionAll { inputs } => self.resolve_query_union_all(inputs, state).await?,
             QueryNode::Sort {
@@ -201,6 +211,9 @@ impl PlanResolver<'_> {
                     .await?
             }
             QueryNode::Pivot(pivot) => self.resolve_query_pivot(pivot, state).await?,
+            QueryNode::Transpose(transpose) => {
+                self.resolve_query_transpose(transpose, state).await?
+            }
             QueryNode::Unpivot(unpivot) => self.resolve_query_unpivot(unpivot, state).await?,
             QueryNode::ToSchema { input, schema } => {
                 self.resolve_query_to_schema(*input, schema, state).await?
@@ -231,7 +244,7 @@ impl PlanResolver<'_> {
                 name,
                 metrics,
             } => {
-                self.resolve_query_collect_metrics(*input, name, metrics, state)
+                self.resolve_query_collect_metrics(*input, name, metrics, plan_id, state)
                     .await?
             }
             QueryNode::Parse(parse) => self.resolve_query_parse(parse, state).await?,
@@ -337,11 +350,28 @@ impl PlanResolver<'_> {
                 self.resolve_query_stat_corr(*input, left_column, right_column, method, state)
                     .await?
             }
-            QueryNode::StatApproxQuantile { .. } => {
-                return Err(PlanError::todo("approx quantile"));
+            QueryNode::StatApproxQuantile {
+                input,
+                columns,
+                probabilities,
+                relative_error,
+            } => {
+                self.resolve_query_stat_approx_quantile(
+                    *input,
+                    columns,
+                    probabilities,
+                    relative_error,
+                    state,
+                )
+                .await?
             }
-            QueryNode::StatFreqItems { .. } => {
-                return Err(PlanError::todo("freq items"));
+            QueryNode::StatFreqItems {
+                input,
+                columns,
+                support,
+            } => {
+                self.resolve_query_stat_freq_items(*input, columns, support, state)
+                    .await?
             }
             QueryNode::StatSampleBy {
                 input,
@@ -413,22 +443,45 @@ impl PlanResolver<'_> {
         Ok(plan)
     }
 
+    /// Resolves the plan without hidden fields but for the metadata columns of its tables, which
+    /// the operator above it may name.
+    async fn resolve_query_plan_with_metadata(
+        &self,
+        plan: spec::QueryPlan,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let plan = self
+            .resolve_query_plan_with_hidden_fields(plan, state)
+            .await?;
+        self.remove_fields(plan, state, |info| info.is_hidden() && !info.is_metadata())
+    }
+
     fn remove_hidden_fields(
         &self,
         plan: LogicalPlan,
         state: &PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        self.remove_fields(plan, state, FieldInfo::is_hidden)
+    }
+
+    /// The plan without the fields that `removed` names.
+    fn remove_fields(
+        &self,
+        plan: LogicalPlan,
+        state: &PlanResolverState,
+        removed: impl Fn(&FieldInfo) -> bool,
+    ) -> PlanResult<LogicalPlan> {
         let mut columns = vec![];
-        let mut has_hidden_columns = false;
+        let mut has_removed_columns = false;
         for column in plan.schema().columns() {
             let info = state.get_field_info(column.name())?;
-            if info.is_hidden() {
-                has_hidden_columns = true;
+            if removed(info) {
+                has_removed_columns = true;
             } else {
                 columns.push(column);
             }
         }
-        if has_hidden_columns {
+        if has_removed_columns {
             let plan = LogicalPlanBuilder::new(plan)
                 .project(columns.into_iter().map(Expr::Column))?
                 .build()?;

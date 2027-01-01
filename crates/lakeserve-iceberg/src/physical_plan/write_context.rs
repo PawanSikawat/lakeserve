@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::datasource::type_converter::{arrow_schema_to_iceberg, iceberg_schema_to_arrow};
+use crate::operations::CommitBranch;
 use crate::operations::helpers::{SchemaFor, check_schema_format_version};
-use crate::physical_plan::write_location;
+use crate::physical_plan::write_location::{self, DataLocation, FileLayout};
 use crate::physical_plan::writer_options::IcebergWriterExecOptions;
 use crate::schema_evolution::{SchemaEvolver, SchemaMode};
 use crate::spec::partition::{PartitionSpec, UnboundPartitionSpec};
@@ -31,11 +32,14 @@ pub struct IcebergBaseWriteContext {
     pub last_column_id: i32,
     pub current_schema_id: i32,
     pub last_partition_id: i32,
+    /// The head of `branch`.
     pub current_snapshot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "CommitBranch::is_default")]
+    pub branch: CommitBranch,
 }
 
 impl IcebergBaseWriteContext {
-    fn from_metadata(metadata: &TableMetadata) -> Self {
+    fn new(metadata: &TableMetadata, branch: &CommitBranch) -> Self {
         Self {
             format_version: metadata.format_version,
             partition_specs: metadata.partition_specs.clone(),
@@ -45,6 +49,7 @@ impl IcebergBaseWriteContext {
             current_schema_id: metadata.current_schema_id,
             last_partition_id: metadata.last_partition_id,
             current_snapshot_id: metadata.current_snapshot_id,
+            branch: branch.clone(),
         }
     }
 
@@ -67,6 +72,8 @@ pub struct IcebergWriteContext {
     pub writer_schema: IcebergSchema,
     pub writer_partition_spec: Option<PartitionSpec>,
     pub data_location: String,
+    #[serde(default)]
+    pub file_layout: FileLayout,
     pub commit_writer_schema: bool,
     pub commit_writer_partition_spec: bool,
     pub requirements: Vec<TableRequirement>,
@@ -123,6 +130,14 @@ impl IcebergWriteContext {
             ))
         })
     }
+
+    /// The data location, with where files go below it.
+    pub(crate) fn file_location(&self) -> Result<DataLocation> {
+        Ok(DataLocation {
+            url: self.data_location()?,
+            layout: self.file_layout.clone(),
+        })
+    }
 }
 
 pub(crate) fn input_schema_with_logical_metadata(
@@ -170,18 +185,20 @@ pub fn prepare_iceberg_write_context(
         writer_schema,
         writer_partition_spec,
         data_location,
+        file_layout,
         commit_writer_schema,
         commit_writer_partition_spec,
         requirements,
         variant_shredding,
     ) = if let Some(table_metadata) = base_metadata {
-        crate::properties::validate_write_properties(&table_metadata.properties)?;
         let data_location = write_location::resolve_data_location_from_options_and_properties(
             options.write_data_path.as_deref(),
             options.write_folder_storage_path.as_deref(),
             &table_metadata.properties,
             table_url,
         )?;
+        let file_layout =
+            FileLayout::from_properties(&table_metadata.properties, table_url, &data_location)?;
         let variant_shredding = options.variant_shredding_config(&table_metadata.properties)?;
         let schema_outcome = SchemaEvolver::evolve(table_metadata, input_schema, schema_mode)?;
         // Also catches a table a catalog created with a schema its version cannot hold, before
@@ -250,6 +267,7 @@ pub fn prepare_iceberg_write_context(
             schema_outcome.iceberg_schema,
             partition_spec,
             data_location,
+            file_layout,
             commit_writer_schema,
             commit_writer_partition_spec,
             requirements,
@@ -263,7 +281,6 @@ pub fn prepare_iceberg_write_context(
                 &options.table_properties,
                 &writer_schema,
             )?;
-        crate::properties::validate_write_properties(&metadata_properties)?;
         let variant_shredding = options.variant_shredding_config(&metadata_properties)?;
         if writer_schema.fields().iter().any(|field| field.id == 0) {
             return Err(DataFusionError::Plan(
@@ -297,10 +314,13 @@ pub fn prepare_iceberg_write_context(
             &metadata_properties,
             table_url,
         )?;
+        let file_layout =
+            FileLayout::from_properties(&metadata_properties, table_url, &data_location)?;
         (
             writer_schema,
             partition_spec,
             data_location,
+            file_layout,
             true,
             true,
             Vec::new(),
@@ -313,10 +333,12 @@ pub fn prepare_iceberg_write_context(
         bloom_probe_fields: base_metadata
             .map(crate::bloom_workload::ranked)
             .unwrap_or_default(),
-        base_table: base_metadata.map(IcebergBaseWriteContext::from_metadata),
+        base_table: base_metadata
+            .map(|metadata| IcebergBaseWriteContext::new(metadata, &options.branch)),
         writer_schema,
         writer_partition_spec,
         data_location: data_location.to_string(),
+        file_layout,
         commit_writer_schema,
         commit_writer_partition_spec,
         requirements,

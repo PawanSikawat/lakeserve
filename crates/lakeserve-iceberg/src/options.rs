@@ -11,13 +11,13 @@
 // limitations under the License.
 
 use datafusion::catalog::Session;
-use datafusion::common::DataFusionError;
+use datafusion::common::{DataFusionError, Result, plan_err};
 pub(crate) use lakeserve_data_source::options::{
     BuildPartialOptions, PartialOptions, ResolveOptions, parsers,
 };
 use lakeserve_source::datasource::OptionLayer;
 
-use crate::error::{DataSourceError, DataSourceResult};
+use crate::error::DataSourceResult;
 
 pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/options/iceberg.rs"));
@@ -29,15 +29,77 @@ impl ResolveOptions for r#gen::IcebergReadOptions {
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
-        let options = partial.finalize()?;
-        check_snapshot_selection(&options)?;
-        Ok(options)
+        partial.finalize()
     }
 }
 
-/// Rejects `as-of-timestamp` together with another way of selecting the snapshot, as Iceberg's
-/// Spark source rejects it together with `snapshot-id`.
-fn check_snapshot_selection(options: &r#gen::IcebergReadOptions) -> DataSourceResult<()> {
+/// Rejects options of a read of a table's `changes` that do not go together, or that it has not.
+pub(crate) fn check_changes(options: &r#gen::IcebergReadOptions) -> Result<()> {
+    for (id, of_id, timestamp, of_time) in [
+        (
+            options.start_snapshot_id,
+            "start-snapshot-id",
+            options.start_timestamp,
+            "start-timestamp",
+        ),
+        (
+            options.end_snapshot_id,
+            "end-snapshot-id",
+            options.end_timestamp,
+            "end-timestamp",
+        ),
+    ] {
+        if id.is_some() && timestamp.is_some() {
+            return plan_err!("Cannot set both {of_id} and {of_time} for changelogs");
+        }
+    }
+    if let (Some(start), Some(end)) = (options.start_timestamp, options.end_timestamp)
+        && start >= end
+    {
+        return plan_err!(
+            "Cannot set start-timestamp to be greater than end-timestamp for changelogs"
+        );
+    }
+    if options.snapshot_id.is_some()
+        || options.use_ref.is_some()
+        || options.timestamp_as_of.is_some()
+        || options.as_of_timestamp.is_some()
+    {
+        return plan_err!(
+            "Cannot select snapshot in table: CHANGES. Use `start-snapshot-id` and `end-snapshot-id`, or `start-timestamp` and `end-timestamp`."
+        );
+    }
+    Ok(())
+}
+
+/// Rejects options that select the snapshot together where Iceberg's Spark source does.
+pub(crate) fn check_snapshot_selection(options: &r#gen::IcebergReadOptions) -> Result<()> {
+    let error = |message: String| Err(DataFusionError::Plan(message));
+    if options.start_timestamp.is_some() || options.end_timestamp.is_some() {
+        return error(
+            "Only changelog scans support `start-timestamp` and `end-timestamp`. Use `start-snapshot-id` and `end-snapshot-id` for incremental scans."
+                .to_string(),
+        );
+    }
+    let of_one_snapshot = [
+        ("snapshot-id", options.snapshot_id.is_some()),
+        ("as-of-timestamp", options.as_of_timestamp.is_some()),
+        ("timestampAsOf", options.timestamp_as_of.is_some()),
+    ];
+    let of_one_snapshot = of_one_snapshot.iter().find(|(_, set)| *set);
+    if let Some((other, _)) = of_one_snapshot
+        && options.start_snapshot_id.is_some()
+    {
+        return error(format!(
+            "Cannot set both start-snapshot-id and {other} to select which table snapshots to scan"
+        ));
+    }
+    if options.end_snapshot_id.is_some() && options.start_snapshot_id.is_none() {
+        return error(
+            "Cannot set only `end-snapshot-id` for incremental scans. Please, set `start-snapshot-id` too."
+                .to_string(),
+        );
+    }
     if options.as_of_timestamp.is_none() {
         return Ok(());
     }
@@ -50,9 +112,9 @@ fn check_snapshot_selection(options: &r#gen::IcebergReadOptions) -> DataSourceRe
     } else {
         return Ok(());
     };
-    Err(DataSourceError::DataFusion(DataFusionError::Plan(format!(
+    error(format!(
         "Cannot set both {other} and as-of-timestamp to select which table snapshot to scan"
-    ))))
+    ))
 }
 
 impl ResolveOptions for r#gen::IcebergWriteOptions {
@@ -70,6 +132,7 @@ mod tests {
     use datafusion::prelude::SessionContext;
 
     use super::*;
+    use crate::error::DataSourceError;
     use crate::options::r#gen::{IcebergReadOptions, IcebergWriteOptions};
 
     fn option_list(items: &[(&str, &str)]) -> Vec<OptionLayer> {
@@ -137,8 +200,9 @@ mod tests {
                 (key, value),
             ]));
             let error = result
-                .err()
-                .map(|error| error.to_string())
+                .map(|options| check_snapshot_selection(&options))
+                .map(|checked| checked.err().map(|error| error.to_string()))
+                .unwrap_or_default()
                 .unwrap_or_default();
             assert!(
                 error.contains(&format!(
@@ -151,14 +215,7 @@ mod tests {
 
     #[test]
     fn row_affecting_read_options_are_rejected() {
-        for key in [
-            "start-snapshot-id",
-            "end-snapshot-id",
-            "start-timestamp",
-            "end-timestamp",
-            "scan-task-set-id",
-            "Start-Snapshot-Id",
-        ] {
+        for key in ["scan-task-set-id", "Scan-Task-Set-Id"] {
             assert_eq!(
                 rejected_key(read(option_list(&[(key, "1")]))).as_deref(),
                 Some(key)
@@ -168,19 +225,36 @@ mod tests {
 
     #[test]
     fn write_options_that_change_the_write_are_rejected() {
-        for key in [
-            "branch",
-            "wap-id",
-            "snapshot-property.job-id",
-            "Snapshot-Property.job-id",
-            "rewritten-file-scan-task-set-id",
-            "output-spec-id",
-        ] {
+        for key in ["rewritten-file-scan-task-set-id", "output-spec-id"] {
             assert_eq!(
                 rejected_key(write(option_list(&[(key, "1")]))).as_deref(),
                 Some(key)
             );
         }
+    }
+
+    #[test]
+    fn snapshot_properties_of_all_layers_are_collected() -> DataSourceResult<()> {
+        let options = write(vec![
+            OptionLayer::OptionList {
+                items: [("snapshot-property.a", "1"), ("snapshot-property.b", "1")]
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .to_vec(),
+            },
+            OptionLayer::OptionList {
+                items: [("Snapshot-Property.B", "2"), ("snapshot-property.c.d", "")]
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .to_vec(),
+            },
+        ])?;
+        let expected = [("a", "1"), ("b", "2"), ("c.d", "")];
+        assert_eq!(
+            options.snapshot_property,
+            expected
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .into()
+        );
+        Ok(())
     }
 
     #[test]

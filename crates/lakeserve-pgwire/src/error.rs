@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use lakeserve_common::error_condition::{ErrorCondition, ErrorDescription};
 use lakeserve_common::storage_credentials::redact_storage_options as redact;
 use tonic::{Code, Status};
 use tonic_types::StatusExt;
@@ -41,8 +42,6 @@ pub(crate) mod code {
     pub const UNDEFINED_FUNCTION: &str = "42883";
     pub const UNDEFINED_OBJECT: &str = "42704";
     pub const UNDEFINED_PARAMETER: &str = "42P02";
-    pub const DUPLICATE_TABLE: &str = "42P07";
-    pub const DUPLICATE_SCHEMA: &str = "42P06";
     pub const DATATYPE_MISMATCH: &str = "42804";
     pub const SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION: &str = "42000";
     pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
@@ -226,6 +225,11 @@ pub(crate) fn from_status(status: &Status) -> PgError {
                 .unwrap_or_else(|| sqlstate_of_message(&message, class.as_deref())),
         },
     };
+    // PostgreSQL's messages do not repeat the code.
+    let message = match message.rsplit_once(" SQLSTATE: ") {
+        Some((text, state)) if state.len() == 5 => text.to_string(),
+        _ => message,
+    };
     let message = match code {
         code::UNDEFINED_COLUMN => undefined_column_message(&message).unwrap_or(message),
         _ => message,
@@ -233,48 +237,13 @@ pub(crate) fn from_status(status: &Status) -> PgError {
     PgError::new(code, message)
 }
 
-/// PostgreSQL's message for a column that Lakeserve's planner did not find, which it names as
-/// `attribute ObjectName([Identifier("a"), ...]) is missing from the schema`: `column "a" does
-/// not exist`, or `column t.a does not exist` for a qualified name, as PostgreSQL writes them.
+/// PostgreSQL's message for a column that Lakeserve's planner did not find: `column "a" does not
+/// exist`, or `column t.a does not exist` for a qualified name, as PostgreSQL writes them.
 fn undefined_column_message(message: &str) -> Option<String> {
-    let start = message.find("attribute ObjectName([")? + "attribute ObjectName([".len();
-    let rest = &message[start..];
-    let end = rest.find("]) is missing from the schema")?;
-    let mut parts = Vec::new();
-    let mut chars = rest[..end].chars();
-    loop {
-        let prefix: String = chars.by_ref().take_while(|c| *c != '"').collect();
-        if prefix.trim_start_matches(", ") != "Identifier(" {
-            return None;
-        }
-        let mut part = String::new();
-        loop {
-            match chars.next()? {
-                '"' => break,
-                '\\' => match chars.next()? {
-                    'n' => part.push('\n'),
-                    't' => part.push('\t'),
-                    'r' => part.push('\r'),
-                    '0' => part.push('\0'),
-                    'u' => {
-                        let code: String = chars.by_ref().take_while(|c| *c != '}').collect();
-                        part.push(char::from_u32(
-                            u32::from_str_radix(code.trim_start_matches('{'), 16).ok()?,
-                        )?);
-                    }
-                    other => part.push(other),
-                },
-                c => part.push(c),
-            }
-        }
-        if chars.next()? != ')' {
-            return None;
-        }
-        parts.push(part);
-        if chars.as_str().is_empty() {
-            break;
-        }
-    }
+    let error = ErrorDescription::of(message)?;
+    let name = error.parameters.get("objectName")?;
+    let parts = name.strip_prefix('`')?.strip_suffix('`')?.split("`.`");
+    let parts = Vec::from_iter(parts.map(|part| part.replace("``", "`")));
     Some(match parts.as_slice() {
         [name] => format!("column \"{name}\" does not exist"),
         _ => format!("column {} does not exist", parts.join(".")),
@@ -301,30 +270,20 @@ pub(crate) fn session_closed() -> PgError {
     )
 }
 
-/// The SQLSTATE of a Spark error condition, which Spark mostly takes from PostgreSQL.
+/// The SQLSTATE of a Spark error condition. Spark takes most of them from PostgreSQL; this has
+/// PostgreSQL's for the conditions for which Spark has one of its own.
 fn sqlstate_of_condition(condition: Option<&str>) -> Option<&'static str> {
     let condition = condition?;
     let main = condition.split('.').next().unwrap_or(condition);
     Some(match main {
-        "TABLE_OR_VIEW_NOT_FOUND" => code::UNDEFINED_TABLE,
-        "UNRESOLVED_COLUMN" | "UNRESOLVED_FIELD" | "UNRESOLVED_MAP_KEY" => code::UNDEFINED_COLUMN,
-        "UNRESOLVED_ROUTINE" | "ROUTINE_NOT_FOUND" => code::UNDEFINED_FUNCTION,
         "SCHEMA_NOT_FOUND" => code::INVALID_SCHEMA_NAME,
         "CATALOG_NOT_FOUND" => code::INVALID_CATALOG_NAME,
-        "TABLE_OR_VIEW_ALREADY_EXISTS" => code::DUPLICATE_TABLE,
-        "SCHEMA_ALREADY_EXISTS" => code::DUPLICATE_SCHEMA,
-        "PARSE_SYNTAX_ERROR" | "PARSE_EMPTY_STATEMENT" => code::SYNTAX_ERROR,
-        "DIVIDE_BY_ZERO" | "INTERVAL_DIVIDED_BY_ZERO" => code::DIVISION_BY_ZERO,
+        "PARSE_EMPTY_STATEMENT" => code::SYNTAX_ERROR,
         "CAST_INVALID_INPUT" => code::INVALID_TEXT_REPRESENTATION,
-        "CAST_OVERFLOW"
-        | "ARITHMETIC_OVERFLOW"
-        | "NUMERIC_VALUE_OUT_OF_RANGE"
-        | "CAST_OVERFLOW_IN_TABLE_INSERT" => code::NUMERIC_VALUE_OUT_OF_RANGE,
         "DATATYPE_MISMATCH" | "INCOMPATIBLE_DATA_FOR_TABLE" => code::DATATYPE_MISMATCH,
         "NOT_NULL_ASSERT_VIOLATION" | "NOT_NULL_CONSTRAINT_VIOLATION" => code::NOT_NULL_VIOLATION,
-        "UNSUPPORTED_FEATURE" => code::FEATURE_NOT_SUPPORTED,
         "OPERATION_CANCELED" => code::QUERY_CANCELED,
-        _ => return None,
+        _ => ErrorCondition::named(condition)?.sql_state,
     })
 }
 
@@ -342,15 +301,9 @@ pub(crate) fn sqlstate_of_message(message: &str, class: Option<&str>) -> &'stati
         code::STATEMENT_TOO_COMPLEX
     } else if lower.contains("is missing value for non-generated column") {
         code::NOT_NULL_VIOLATION
-    } else if lower.contains("table or view not found")
-        || lower.contains("table not found")
-        || lower.contains("no table named")
-    {
+    } else if lower.contains("table not found") || lower.contains("no table named") {
         code::UNDEFINED_TABLE
-    } else if lower.contains("cannot resolve attribute")
-        || lower.contains("no field named")
-        || lower.contains("column not found")
-    {
+    } else if lower.contains("no field named") || lower.contains("column not found") {
         code::UNDEFINED_COLUMN
     } else if lower.contains("resources exhausted")
         || lower.contains("out of memory")
@@ -396,11 +349,11 @@ mod tests {
     fn messages_name_their_sqlstate() {
         for (message, expected) in [
             (
-                "Table not found: [TABLE_OR_VIEW_NOT_FOUND] Table or view not found: default.x",
+                "table 'x' not found: no table named x",
                 code::UNDEFINED_TABLE,
             ),
             (
-                "attribute ObjectName([Identifier(\"nocol\")]) is missing from the schema: cannot resolve attribute",
+                "Schema error: No field named nocol.",
                 code::UNDEFINED_COLUMN,
             ),
             (
@@ -437,11 +390,14 @@ mod tests {
         }
         for (message, expected) in [
             (
-                r#"Error during planning: attribute ObjectName([Identifier("nope")]) is missing from the schema: cannot resolve attribute"#,
+                "Error during planning: [UNRESOLVED_COLUMN.WITH_SUGGESTION] A column, variable, or \
+                 function parameter with name `nope` cannot be resolved. Did you mean one of the \
+                 following? [`note`].",
                 r#"column "nope" does not exist"#,
             ),
             (
-                r#"attribute ObjectName([Identifier("t"), Identifier("No\"pe")]) is missing from the schema: cannot resolve attribute or outer attribute"#,
+                "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter \
+                 with name `t`.`No\"pe` cannot be resolved.",
                 r#"column t.No"pe does not exist"#,
             ),
         ] {
@@ -497,6 +453,19 @@ mod tests {
         ));
         assert_eq!(error.code, code::QUERY_CANCELED);
         assert_eq!(error.severity, Severity::Error);
+    }
+
+    #[test]
+    fn conditions_have_the_sqlstate_that_spark_gives_them() {
+        let error = from_status(&spark_status(
+            "SCALAR_SUBQUERY_TOO_MANY_ROWS",
+            "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned. SQLSTATE: 21000",
+        ));
+        assert_eq!(error.code, "21000");
+        assert_eq!(
+            error.message,
+            "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned."
+        );
     }
 
     #[test]

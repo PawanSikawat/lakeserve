@@ -11,6 +11,9 @@
 # with the default cast options, and to_local_time for an input with a time zone.
 # spark_struct_rename, which map functions now plan, was read on 2026-12-04: it relabels the fields of
 # its argument as its target type (which its Hash and Eq cover) and copies no value.
+# spark_timestamp_add_interval and spark_try_cast, which session_window now plans, were read on
+# 2026-12-31: they read their arguments alone. A cast of a string to a timestamp, which can depend on
+# the date, is Stable.
 #
 # A name here says nothing of a function whose value depends on the order of its rows
 # (first_value, array_agg, mode on a tie): that is for the rules of fingerprints to tell.
@@ -303,6 +306,7 @@ scalar schema_of_csv
 scalar schema_of_json
 scalar schema_of_variant
 scalar sentences
+scalar session_window
 scalar sha1
 scalar sha224
 scalar sha256
@@ -318,12 +322,14 @@ scalar spark_ansi_cast
 scalar spark_array
 scalar spark_array_compact
 scalar spark_array_contains
+scalar spark_array_item
 scalar spark_array_position
 scalar spark_base64
 scalar spark_bin
 scalar spark_binary_lpad
 scalar spark_binary_rpad
 scalar spark_binary_substring
+scalar spark_binary_to_string
 scalar spark_bit_length
 scalar spark_bround
 scalar spark_ceil
@@ -335,8 +341,10 @@ scalar spark_date
 scalar spark_date_format
 scalar spark_decode
 scalar spark_div
+scalar spark_element_at
 scalar spark_encode
 scalar spark_floor
+scalar spark_get_array_item
 scalar spark_get_json_object
 scalar spark_initcap
 scalar spark_isnan
@@ -360,10 +368,13 @@ scalar spark_struct_rename
 scalar spark_time_bucket
 scalar spark_time_diff
 scalar spark_time_trunc
+scalar spark_timestamp_add_interval
 scalar spark_to_binary
 scalar spark_to_char
 scalar spark_trunc
 scalar spark_try_aes_decrypt
+scalar spark_try_cast
+scalar spark_try_element_at
 scalar spark_try_parse_url
 scalar spark_try_timestamp_add_interval
 scalar spark_try_to_binary
@@ -477,6 +488,7 @@ unplanned int
 unplanned smallint
 unplanned string
 unplanned time
+unplanned timediff
 unplanned timestamp
 unplanned tinyint
 window cume_dist
@@ -485,6 +497,7 @@ window first_value
 window lag
 window last_value
 window lead
+window merge_sessions
 window nth_value
 window ntile
 window percent_rank

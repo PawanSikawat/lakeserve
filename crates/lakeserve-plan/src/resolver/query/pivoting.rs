@@ -18,6 +18,7 @@ use lakeserve_function::scalar::struct_function::StructFunction;
 
 use crate::collect_logical_plan;
 use crate::error::{PlanError, PlanResult};
+use crate::function::datetime_utils::{interval_units, with_interval_units};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -204,7 +205,7 @@ impl PlanResolver<'_> {
 
     /// Infer pivot values by collecting the distinct values of the pivot column
     /// from the input, sorted ascending (matching Spark's `pivot(column)`).
-    async fn infer_pivot_values(
+    pub(super) async fn infer_pivot_values(
         &self,
         input: &LogicalPlan,
         pivot_column: &expr::Expr,
@@ -393,6 +394,27 @@ impl PlanResolver<'_> {
             }
         }
 
+        // The intervals of a value column get all the units that they have between them.
+        let mut values = values;
+        for position in 0..value_column_names.len() {
+            let mut units = None::<spec::SparkIntervalMetadata>;
+            for (_, columns) in &values {
+                let column = interval_units(&columns[position], input.schema().as_ref())?;
+                units = match (units, column) {
+                    (Some(units), Some(column)) => units.wider(column),
+                    (units, column) => units.or(column),
+                };
+            }
+            let Some(units) = units else { continue };
+            for (_, columns) in &mut values {
+                let column = columns[position].clone();
+                if interval_units(&column, input.schema().as_ref())?.is_some() {
+                    columns[position] =
+                        with_interval_units(column, units, input.schema().as_ref())?;
+                }
+            }
+        }
+
         let struct_function = ScalarUDF::from(StructFunction::new(
             std::iter::once(variable_column_name)
                 .chain(value_column_names.iter().cloned())
@@ -538,7 +560,7 @@ fn scalar_is_nan(scalar: &ScalarValue) -> bool {
 /// Build `count(1) FILTER (WHERE predicate)`: the number of rows in the group that match
 /// the pivot value. Used to distinguish an absent (group, pivot-value) combination (zero
 /// matching rows -> NULL cell) from a present one whose aggregate happens to be `0`.
-fn count_rows_matching(predicate: &expr::Expr) -> expr::Expr {
+pub(super) fn count_rows_matching(predicate: &expr::Expr) -> expr::Expr {
     expr::Expr::AggregateFunction(expr::AggregateFunction {
         func: count_udaf(),
         params: AggregateFunctionParams {

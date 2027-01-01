@@ -4,21 +4,22 @@ use datafusion_common::TableReference;
 use datafusion_expr::{LogicalPlan, SubqueryAlias};
 use lakeserve_catalog::command::CatalogCommand;
 use lakeserve_catalog::manager::CatalogManager;
-use lakeserve_catalog::manager::tracker::CatalogLogicalPlanId;
+use lakeserve_catalog::manager::tracker::CatalogViewPlanId;
+use lakeserve_catalog::manager::view::ViewChange;
 use lakeserve_catalog::provider::{
     CreateTemporaryViewColumnOptions, CreateTemporaryViewOptions, CreateViewColumnOptions,
     CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
-use lakeserve_common_datafusion::catalog::TemporaryViewSource;
+use lakeserve_common_datafusion::catalog::{TableKind, TemporaryViewSource, ViewPlan};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{PlanResolverState, SessionVariableUse};
 
 impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_catalog_create_view(
@@ -37,6 +38,7 @@ impl PlanResolver<'_> {
             properties,
         } = definition;
         // Resolve the query plan to register fields in state and extract column types.
+        state.session_variables = SessionVariableUse::Refused;
         let resolved_input = self.resolve_query_plan(*input, state).await?;
         let schema = resolved_input.schema();
         let columns = if let Some(columns) = columns {
@@ -109,6 +111,7 @@ impl PlanResolver<'_> {
         &self,
         table: spec::ObjectName,
         query: Option<Box<spec::QueryPlan>>,
+        level: spec::StorageLevel,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let view = match (query, table.parts()) {
@@ -136,6 +139,7 @@ impl PlanResolver<'_> {
         self.resolve_catalog_command(CatalogCommand::CacheTable {
             table: table.into(),
             view,
+            level,
         })
     }
 
@@ -145,7 +149,7 @@ impl PlanResolver<'_> {
         is_global: bool,
         definition: spec::TemporaryViewDefinition,
         state: &mut PlanResolverState,
-    ) -> PlanResult<CreateTemporaryViewOptions<CatalogLogicalPlanId>> {
+    ) -> PlanResult<CreateTemporaryViewOptions<CatalogViewPlanId>> {
         let spec::TemporaryViewDefinition {
             input,
             columns,
@@ -194,7 +198,10 @@ impl PlanResolver<'_> {
             }
             _ => None,
         };
+        state.session_variables = SessionVariableUse::References;
+        state.view_reads = Some(vec![]);
         let input = self.resolve_query_plan(*input, state).await?;
+        let reads = state.view_reads.take().unwrap_or_default();
         let input = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
             Arc::new(input),
             TableReference::Bare {
@@ -220,7 +227,8 @@ impl PlanResolver<'_> {
         // A view may read the one before it, so that a session's views nest without end.
         make_room_to_resolve(&input).await?;
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let input: CatalogLogicalPlanId = manager.track_logical_plan(Arc::new(input))?;
+        let input: CatalogViewPlanId =
+            manager.track_view_plan(ViewPlan::new(Arc::new(input), reads))?;
         Ok(CreateTemporaryViewOptions {
             input,
             columns,
@@ -229,6 +237,74 @@ impl PlanResolver<'_> {
             comment,
             properties,
             source,
+        })
+    }
+
+    pub(in super::super) async fn resolve_catalog_alter_view(
+        &self,
+        view: spec::ObjectName,
+        operation: spec::AlterViewOperation,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        use spec::AlterViewOperation::{Query, Rename, SetProperties, UnsetProperties};
+        let status = self
+            .ctx
+            .extension::<CatalogManager>()?
+            .get_table_or_view(view.parts())
+            .await?;
+        let change = match operation {
+            Query { definition, input } => {
+                let (is_global, comment, properties) = match status.kind {
+                    TableKind::Table { .. } => return Err(not_a_view(&status.name)),
+                    TableKind::View {
+                        comment,
+                        properties,
+                        ..
+                    } => {
+                        let definition = spec::ViewDefinition {
+                            definition,
+                            input,
+                            columns: None,
+                            if_not_exists: false,
+                            replace: true,
+                            comment,
+                            properties,
+                        };
+                        return self
+                            .resolve_catalog_create_view(view, definition, state)
+                            .await;
+                    }
+                    TableKind::TemporaryView {
+                        comment,
+                        properties,
+                        ..
+                    } => (false, comment, properties),
+                    TableKind::GlobalTemporaryView {
+                        comment,
+                        properties,
+                        ..
+                    } => (true, comment, properties),
+                };
+                let definition = spec::TemporaryViewDefinition {
+                    input,
+                    columns: None,
+                    if_not_exists: false,
+                    replace: true,
+                    comment,
+                    properties,
+                };
+                let view = spec::Identifier::from(status.name);
+                return self
+                    .resolve_catalog_create_temporary_view(view, is_global, definition, state)
+                    .await;
+            }
+            Rename { name } => ViewChange::Rename(name.into()),
+            SetProperties { properties } => ViewChange::SetProperties(properties),
+            UnsetProperties { keys } => ViewChange::UnsetProperties(keys),
+        };
+        self.resolve_catalog_command(CatalogCommand::AlterView {
+            view: view.into(),
+            change,
         })
     }
 
@@ -257,4 +333,10 @@ impl PlanResolver<'_> {
         };
         self.resolve_catalog_command(command)
     }
+}
+
+fn not_a_view(name: &str) -> PlanError {
+    PlanError::AnalysisError(format!(
+        "[EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE] The table `{name}` does not support ALTER VIEW ... AS."
+    ))
 }

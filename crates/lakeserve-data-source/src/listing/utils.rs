@@ -17,6 +17,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use percent_encoding::percent_decode;
 
 use crate::listing::source::ListingFileSample;
 use crate::url::PathGlobFilter;
@@ -284,16 +285,45 @@ pub fn infer_partitions(files: &[ListingFileSample<'_>]) -> Result<Vec<String>> 
     Ok(inferred.unwrap_or_default())
 }
 
+/// The values of the Hive partition directories between `prefix` and the file at `location`, in
+/// their order, with the escapes of their names resolved. The value of
+/// [`HIVE_DEFAULT_PARTITION`] is none. `None` if the file is not below `prefix`, or is in a
+/// directory that is not one of a partition.
+pub fn hive_partition_values(
+    prefix: &Path,
+    location: &Path,
+) -> Option<Vec<(String, Option<String>)>> {
+    let segments = location.prefix_match(prefix)?.collect::<Vec<_>>();
+    let (_file, directories) = segments.split_last()?;
+    let unescaped = |text: &str| {
+        percent_decode(text.as_bytes())
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    (directories.iter())
+        .map(|directory| {
+            let (name, value) = directory.as_ref().split_once('=')?;
+            let value = (value != HIVE_DEFAULT_PARTITION).then(|| unescaped(value));
+            (!name.is_empty()).then(|| (unescaped(name), value))
+        })
+        .collect()
+}
+
+/// The name of the directory of the rows whose partition column is NULL.
+pub const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
+
 /// The Hive partition fields of an inferred schema.
 ///
 /// Every field is nullable because a directory named after the table's
 /// `listing_table_hive_default_partition_name` (`__HIVE_DEFAULT_PARTITION__`) is read as NULL.
 /// A non-nullable field would let the optimizer fold `x IS NULL` to an empty relation and
 /// count NULL rows as values.
-pub fn inferred_partition_fields(names: impl IntoIterator<Item = String>) -> Vec<FieldRef> {
-    names
+pub fn inferred_partition_fields(
+    columns: impl IntoIterator<Item = (String, DataType)>,
+) -> Vec<FieldRef> {
+    columns
         .into_iter()
-        .map(|name| Arc::new(Field::new(name, DataType::Utf8, true)))
+        .map(|(name, data_type)| Arc::new(Field::new(name, data_type, true)))
         .collect()
 }
 
@@ -534,7 +564,8 @@ mod tests {
 
     #[test]
     fn test_inferred_partition_fields_are_nullable() {
-        let fields = inferred_partition_fields(["x".to_string(), "y".to_string()]);
+        let fields =
+            inferred_partition_fields(["x", "y"].map(|name| (name.to_string(), DataType::Utf8)));
         assert_eq!(fields.len(), 2);
         for field in fields {
             assert!(field.is_nullable());

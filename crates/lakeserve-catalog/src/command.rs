@@ -1,6 +1,9 @@
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
+use lakeserve_common::error_condition::condition_message;
+use lakeserve_common::spec::StorageLevel;
 use lakeserve_common_datafusion::array::serde::ArrowSerializer;
 use lakeserve_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -18,11 +21,12 @@ use crate::lakehouse::{
     LakehouseCreateMaterialization, LakehouseCreatePlan, LakehouseCreateRequest,
 };
 use crate::manager::CatalogManager;
-use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
+use crate::manager::tracker::{CatalogFunctionId, CatalogViewPlanId};
+use crate::manager::view::ViewChange;
 use crate::provider::{
-    AlterTableOptions, CreateDatabaseOptions, CreateTableOptions, CreateTemporaryViewOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions,
-    DropViewOptions,
+    AlterDatabaseOptions, AlterTableOptions, CreateDatabaseOptions, CreateTableOptions,
+    CreateTemporaryViewOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropTemporaryViewOptions, DropViewOptions,
 };
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
@@ -36,12 +40,18 @@ pub enum CatalogCommand {
         pattern: Option<String>,
     },
     CurrentDatabase,
+    /// The catalog and the database that names refer to.
+    ShowCurrentNamespace,
     SetCurrentDatabase {
         database: Vec<String>,
     },
     CreateDatabase {
         database: Vec<String>,
         options: CreateDatabaseOptions,
+    },
+    AlterDatabase {
+        database: Vec<String>,
+        options: AlterDatabaseOptions,
     },
     DatabaseExists {
         database: Vec<String>,
@@ -97,10 +107,15 @@ pub enum CatalogCommand {
     RefreshTable {
         table: Vec<String>,
     },
+    /// Forgets which files are in a directory.
+    RefreshByPath {
+        path: String,
+    },
     CacheTable {
         table: Vec<String>,
         /// The temporary view to create first, for a query.
-        view: Option<CreateTemporaryViewOptions<CatalogLogicalPlanId>>,
+        view: Option<CreateTemporaryViewOptions<CatalogViewPlanId>>,
+        level: StorageLevel,
     },
     UncacheTable {
         table: Vec<String>,
@@ -163,6 +178,10 @@ pub enum CatalogCommand {
         is_global: bool,
         options: DropTemporaryViewOptions,
     },
+    DropSessionVariable {
+        name: String,
+        if_exists: bool,
+    },
     DropView {
         view: Vec<String>,
         options: DropViewOptions,
@@ -170,7 +189,11 @@ pub enum CatalogCommand {
     CreateTemporaryView {
         view: String,
         is_global: bool,
-        options: CreateTemporaryViewOptions<CatalogLogicalPlanId>,
+        options: CreateTemporaryViewOptions<CatalogViewPlanId>,
+    },
+    AlterView {
+        view: Vec<String>,
+        change: ViewChange,
     },
     CreateView {
         view: Vec<String>,
@@ -198,10 +221,10 @@ pub enum CatalogTableFunction {}
 /// The options of a view with the plan that `manager` tracks for it.
 fn tracked_view_options(
     manager: &CatalogManager,
-    options: CreateTemporaryViewOptions<CatalogLogicalPlanId>,
+    options: CreateTemporaryViewOptions<CatalogViewPlanId>,
 ) -> CatalogResult<CreateTemporaryViewOptions> {
     Ok(CreateTemporaryViewOptions {
-        input: manager.get_tracked_logical_plan(options.input)?,
+        input: manager.get_tracked_view_plan(options.input)?,
         columns: options.columns,
         if_not_exists: options.if_not_exists,
         replace: options.replace,
@@ -218,8 +241,10 @@ impl CatalogCommand {
             CatalogCommand::SetCurrentCatalog { .. } => "SetCurrentCatalog",
             CatalogCommand::ListCatalogs { .. } => "ListCatalogs",
             CatalogCommand::CurrentDatabase => "CurrentDatabase",
+            CatalogCommand::ShowCurrentNamespace => "ShowCurrentNamespace",
             CatalogCommand::SetCurrentDatabase { .. } => "SetCurrentDatabase",
             CatalogCommand::CreateDatabase { .. } => "CreateDatabase",
+            CatalogCommand::AlterDatabase { .. } => "AlterDatabase",
             CatalogCommand::DatabaseExists { .. } => "DatabaseExists",
             CatalogCommand::GetDatabase { .. } => "GetDatabase",
             CatalogCommand::ListDatabases { .. } => "ListDatabases",
@@ -234,6 +259,7 @@ impl CatalogCommand {
             CatalogCommand::ListViews { .. } => "ListViews",
             CatalogCommand::DropTable { .. } => "DropTable",
             CatalogCommand::RefreshTable { .. } => "RefreshTable",
+            CatalogCommand::RefreshByPath { .. } => "RefreshByPath",
             CatalogCommand::CacheTable { .. } => "CacheTable",
             CatalogCommand::UncacheTable { .. } => "UncacheTable",
             CatalogCommand::ClearCache => "ClearCache",
@@ -249,8 +275,10 @@ impl CatalogCommand {
             CatalogCommand::RegisterTableFunction { .. } => "RegisterTableFunction",
             CatalogCommand::DropFunction { .. } => "DropFunction",
             CatalogCommand::DropTemporaryView { .. } => "DropTemporaryView",
+            CatalogCommand::DropSessionVariable { .. } => "DropSessionVariable",
             CatalogCommand::DropView { .. } => "DropView",
             CatalogCommand::CreateTemporaryView { .. } => "CreateTemporaryView",
+            CatalogCommand::AlterView { .. } => "AlterView",
             CatalogCommand::CreateView { .. } => "CreateView",
             CatalogCommand::DescribeTable { .. } => "DescribeTable",
             CatalogCommand::TruncateTable { .. } => "TruncateTable",
@@ -288,7 +316,8 @@ impl CatalogCommand {
             CatalogCommand::SetCurrentCatalog { .. }
             | CatalogCommand::SetCurrentDatabase { .. }
             | CatalogCommand::RegisterFunction { .. }
-            | CatalogCommand::RegisterTableFunction { .. } => display.empty().schema()?,
+            | CatalogCommand::RegisterTableFunction { .. }
+            | CatalogCommand::DropSessionVariable { .. } => display.empty().schema()?,
             CatalogCommand::CurrentCatalog | CatalogCommand::CurrentDatabase => {
                 display.strings().schema()?
             }
@@ -298,12 +327,18 @@ impl CatalogCommand {
             CatalogCommand::DescribeDatabase { .. } => {
                 ArrowSerializer::default().schema::<DescribeDatabaseRow>()?
             }
+            CatalogCommand::ShowCurrentNamespace => {
+                ArrowSerializer::default().schema::<ShowCurrentNamespaceRow>()?
+            }
             CatalogCommand::DatabaseExists { .. }
+            | CatalogCommand::AlterDatabase { .. }
+            | CatalogCommand::RefreshByPath { .. }
             | CatalogCommand::TableExists { .. }
             | CatalogCommand::FunctionExists { .. }
             | CatalogCommand::CreateDatabase { .. }
             | CatalogCommand::CreateTable { .. }
             | CatalogCommand::CreateTemporaryView { .. }
+            | CatalogCommand::AlterView { .. }
             | CatalogCommand::CreateView { .. }
             | CatalogCommand::DropDatabase { .. }
             | CatalogCommand::DropTable { .. }
@@ -352,12 +387,23 @@ impl CatalogCommand {
                 let value = quote_namespace_if_needed(&value);
                 display.strings().to_record_batch(vec![value])?
             }
+            CatalogCommand::ShowCurrentNamespace => {
+                let row = ShowCurrentNamespaceRow {
+                    catalog: manager.default_catalog()?.to_string(),
+                    namespace: quote_namespace_if_needed(&manager.default_database()?),
+                };
+                ArrowSerializer::default().build_record_batch(&[row])?
+            }
             CatalogCommand::SetCurrentDatabase { database } => {
                 manager.set_default_database(database).await?;
                 display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::CreateDatabase { database, options } => {
                 manager.create_database(&database, options).await?;
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::AlterDatabase { database, options } => {
+                manager.alter_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::DatabaseExists { database } => {
@@ -448,7 +494,7 @@ impl CatalogCommand {
                 let rows = rows
                     .into_iter()
                     .map(|row| ShowTablesRow {
-                        database: quote_names_if_needed(&row.database),
+                        namespace: quote_names_if_needed(&row.database),
                         table_name: row.name,
                         is_temporary: row.kind.is_temporary(),
                     })
@@ -464,7 +510,7 @@ impl CatalogCommand {
                     .into_iter()
                     .map(|row| {
                         Ok(ShowTableExtendedRow {
-                            database: quote_names_if_needed(&row.database),
+                            namespace: quote_names_if_needed(&row.database),
                             table_name: row.name.clone(),
                             is_temporary: row.kind.is_temporary(),
                             information: row.show_table_extended_information(formatter)?,
@@ -511,38 +557,51 @@ impl CatalogCommand {
             CatalogCommand::RefreshTable { table } => {
                 // Spark drops what it holds of the table and fails if the table does not exist.
                 manager.refresh_table(&table).await?;
-                manager.get_table_or_view(&table).await?;
+                let status = manager.get_table_or_view(&table).await?;
+                if let TableKind::Table {
+                    location: Some(location),
+                    ..
+                } = &status.kind
+                {
+                    forget_listings(ctx, location)?;
+                }
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CacheTable { table, view } => {
+            CatalogCommand::RefreshByPath { path } => {
+                forget_listings(ctx, &path)?;
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::CacheTable { table, view, level } => {
                 if let (Some(options), [name]) = (view, table.as_slice()) {
                     let options = tracked_view_options(manager, options)?;
                     manager.create_temporary_view(name, options).await?;
                 }
-                manager.cache_table(&table).await?;
+                manager.cache(manager.cache_key_of_table(&table).await?, level)?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::UncacheTable { table, if_exists } => {
-                match manager.uncache_table(&table).await {
+                match manager.cache_key_of_table(&table).await {
                     Err(CatalogError::NotFound(_, _)) if if_exists => {}
-                    result => result?,
+                    key => manager.uncache(&key?)?,
                 }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::ClearCache => {
-                manager.clear_cached_tables()?;
+                manager.clear_cache()?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::IsCached { table } => {
-                let cached = manager.is_table_cached(&table).await?;
-                display.bools().to_record_batch(vec![cached])?
+                let key = manager.cache_key_of_table(&table).await?;
+                let level = manager.cached_level(&key)?;
+                display.bools().to_record_batch(vec![level.is_some()])?
             }
             CatalogCommand::DropTable { table, options } => {
                 manager.forget_cached_table(&table).await?;
                 if options.purge && !manager.purges_dropped_tables(&table)? {
                     drop_and_purge_table(ctx, manager, &table, options).await?;
                 } else {
-                    manager.drop_table(&table, options).await?;
+                    let dropped = manager.drop_table(&table, options).await;
+                    told_apart(dropped, manager, &table, "DROP TABLE").await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -901,19 +960,24 @@ impl CatalogCommand {
                 is_global,
                 options,
             } => {
-                if is_global {
-                    manager.drop_global_temporary_view(&view, options).await?;
+                let existed = if is_global {
+                    manager.drop_global_temporary_view(&view, options).await?
                 } else {
                     manager
                         .forget_cached_table(std::slice::from_ref(&view))
                         .await?;
-                    manager.drop_temporary_view(&view, options).await?;
-                }
-                display.bools().to_record_batch(vec![true])?
+                    manager.drop_temporary_view(&view, options).await?
+                };
+                display.bools().to_record_batch(vec![existed])?
+            }
+            CatalogCommand::DropSessionVariable { name, if_exists } => {
+                manager.session_variables().remove(&name, if_exists)?;
+                display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::DropView { view, options } => {
                 manager.forget_cached_table(&view).await?;
-                manager.drop_maybe_temporary_view(&view, options).await?;
+                let dropped = manager.drop_maybe_temporary_view(&view, options).await;
+                told_apart(dropped, manager, &view, "DROP VIEW").await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTemporaryView {
@@ -927,6 +991,10 @@ impl CatalogCommand {
                 } else {
                     manager.create_temporary_view(&view, options).await?;
                 }
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::AlterView { view, change } => {
+                manager.alter_view(&view, change).await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateView { view, options } => {
@@ -1035,6 +1103,10 @@ impl CatalogCommand {
 
                 let mut rows: Vec<DescribeDatabaseRow> = vec![
                     DescribeDatabaseRow {
+                        info_name: "Catalog Name".to_string(),
+                        info_value: status.catalog,
+                    },
+                    DescribeDatabaseRow {
                         info_name: "Namespace Name".to_string(),
                         info_value: quote_names_if_needed(&status.database),
                     },
@@ -1071,6 +1143,40 @@ impl CatalogCommand {
         };
         Ok(batch)
     }
+}
+
+/// The result `dropped` of the `operation` that drops the table or view `name`: if there is none of
+/// its kind but one of the other, the error says which command to use.
+async fn told_apart(
+    dropped: CatalogResult<()>,
+    manager: &CatalogManager,
+    name: &[String],
+    operation: &str,
+) -> CatalogResult<()> {
+    let Err(CatalogError::NotFound(CatalogObject::Table | CatalogObject::View, _)) = &dropped
+    else {
+        return dropped;
+    };
+    let Ok(found) = manager.get_table_or_view(name).await else {
+        return dropped;
+    };
+    let (required, kind, alternative) = match found.kind {
+        TableKind::Table { is_external, .. } => {
+            let kind = if is_external { "EXTERNAL" } else { "MANAGED" };
+            ("VIEW", kind, "DROP TABLE")
+        }
+        _ => ("EXTERNAL or MANAGED", "VIEW", "DROP VIEW"),
+    };
+    Err(CatalogError::WrongKind(condition_message(
+        "WRONG_COMMAND_FOR_OBJECT_TYPE",
+        &[
+            ("operation", operation),
+            ("requiredType", required),
+            ("objectName", &name.join(".")),
+            ("foundType", kind),
+            ("alternative", alternative),
+        ],
+    )))
 }
 
 /// Drops a table and deletes the files its metadata reaches, as Spark's Iceberg catalog does
@@ -1605,15 +1711,36 @@ struct DescribeTableRow {
 }
 
 #[derive(Serialize, Deserialize)]
+struct ShowCurrentNamespaceRow {
+    catalog: String,
+    namespace: String,
+}
+
+#[derive(Serialize, Deserialize)]
 struct DescribeDatabaseRow {
     info_name: String,
     info_value: String,
 }
 
+/// Forgets which files were found in and above `path`, so that the next read lists them.
+fn forget_listings(ctx: &TaskContext, path: &str) -> CatalogResult<()> {
+    let Some(listings) = ctx.runtime_env().cache_manager.get_list_files_cache() else {
+        return Ok(());
+    };
+    let url =
+        ListingTableUrl::parse(path).map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
+    for listing in listings.list_entries().into_keys() {
+        if listing.path.prefix_matches(url.prefix()) || url.prefix().prefix_matches(&listing.path) {
+            listings.remove(&listing);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShowTablesRow {
-    database: String,
+    namespace: String,
     #[serde(rename = "tableName")]
     table_name: String,
     is_temporary: bool,
@@ -1622,7 +1749,7 @@ struct ShowTablesRow {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShowTableExtendedRow {
-    database: String,
+    namespace: String,
     #[serde(rename = "tableName")]
     table_name: String,
     is_temporary: bool,
@@ -2012,12 +2139,7 @@ mod tests {
         };
 
         assert!(
-            matches!(
-                error,
-                CatalogError::NotFound(CatalogObject::Table, ref message)
-                    if message.contains("[TABLE_OR_VIEW_NOT_FOUND]")
-                        && message.contains("missing")
-            ),
+            matches!(error, CatalogError::NotFound(CatalogObject::Table, ref name) if name == "`missing`"),
             "unexpected table-or-view error: {error:?}"
         );
 

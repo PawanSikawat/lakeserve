@@ -1,11 +1,13 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
+use fancy_regex::Regex;
 use lakeserve_common_datafusion::utils::datetime::arrow_timezone_label;
 
-use crate::error::PlanResult;
+use crate::error::{PlanError, PlanResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
 pub enum DefaultTimestampType {
@@ -56,17 +58,26 @@ pub struct PlanConfig {
     /// Whether identifiers (e.g. column names) are matched case-sensitively.
     /// Spark defaults to case-insensitive matching (`spark.sql.caseSensitive=false`).
     pub case_sensitive: bool,
+    /// Whether a partition column of files read by their path gets a type after its values
+    /// (`spark.sql.sources.partitionColumnTypeInference.enabled`), and is not just a string.
+    pub infer_partition_types: bool,
     pub group_by_aliases: bool,
     pub group_by_ordinal: bool,
     pub order_by_ordinal: bool,
     /// Default for partition overwrite writes; operation options take precedence.
     pub dynamic_partition_overwrite: bool,
+    /// The options that the session's settings give every read and write of an Iceberg table, such as
+    /// `wap-branch`. Those of a statement take precedence.
+    pub iceberg_options: Vec<(String, String)>,
     /// Patterns used to redact sensitive table property keys and values.
     pub redaction_options_regex: String,
     pub redaction_regex: String,
     /// The maximum number of distinct values collected for a pivot without an explicit
     /// value list (`spark.sql.pivotMaxValues`, default 10000). Exceeding it is an error.
     pub pivot_max_values: usize,
+    /// The most rows of a DataFrame that `transpose` makes columns of
+    /// (`spark.sql.transposeMaxValues`, default 500).
+    pub transpose_max_values: usize,
     /// The most levels of a recursive CTE that may return rows, unless its `MAX RECURSION LEVEL`
     /// says otherwise (`spark.sql.cteRecursionLevelLimit`, default 100), or no limit.
     pub cte_recursion_level_limit: Option<usize>,
@@ -87,6 +98,27 @@ pub struct PlanConfig {
 impl PlanConfig {
     pub fn new() -> PlanResult<Self> {
         Ok(Self::default())
+    }
+
+    /// Hides the values of properties or settings that may be secret, as Spark's
+    /// `SQLConf.redactOptions`: both patterns apply to keys and to values.
+    pub fn redact(&self, properties: &mut BTreeMap<String, String>) -> PlanResult<()> {
+        for pattern in [&self.redaction_options_regex, &self.redaction_regex] {
+            let pattern = Regex::new(pattern).map_err(|error| {
+                PlanError::invalid(format!("invalid property redaction pattern: {error}"))
+            })?;
+            for (key, value) in properties.iter_mut() {
+                let is_match = |text: &str| {
+                    pattern.is_match(text).map_err(|error| {
+                        PlanError::invalid(format!("property redaction failed: {error}"))
+                    })
+                };
+                if is_match(key)? || is_match(value)? {
+                    *value = "*********(redacted)".to_string();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The time zone label of the TIMESTAMP values that Lakeserve creates in the session time zone.
@@ -118,13 +150,16 @@ impl Default for PlanConfig {
             map_key_dedup_policy: MapKeyDedupPolicy::Exception,
             cross_join_enabled: true,
             case_sensitive: false,
+            infer_partition_types: true,
             group_by_aliases: true,
             group_by_ordinal: true,
             order_by_ordinal: true,
             dynamic_partition_overwrite: false,
+            iceberg_options: vec![],
             redaction_options_regex: "(?i)url".to_string(),
             redaction_regex: "(?i)secret|password|token|access[.]?key".to_string(),
             pivot_max_values: 10000,
+            transpose_max_values: 500,
             cte_recursion_level_limit: Some(100),
             cte_recursion_row_limit: Some(1_000_000),
             legacy_allow_parameterless_count: false,

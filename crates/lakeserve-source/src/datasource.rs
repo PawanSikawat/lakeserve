@@ -1,10 +1,11 @@
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::plan_datafusion_err;
@@ -178,6 +179,10 @@ pub enum SinkMode {
         condition: Box<ExprWithSource>,
     },
     OverwritePartitions,
+    /// Appends, unless the table has a partition for which the condition holds.
+    AppendUnless {
+        condition: Box<ExprWithSource>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -210,12 +215,35 @@ pub struct SourceInfo {
     /// The layers of options for the data source.
     /// A later layer can override earlier ones.
     pub options: Vec<OptionLayer>,
+    pub settings: ReadSettings,
+}
+
+/// What the settings of a session say of its reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadSettings {
     /// Whether reads match the requested columns case-sensitively against the
     /// physical file schema. Spark defaults to case-insensitive matching
     /// (`spark.sql.caseSensitive=false`). This only affects formats that
     /// reconcile a requested schema against files on read (e.g. Parquet); it is
     /// inert for formats that resolve their schema from metadata.
-    pub read_case_sensitive: bool,
+    pub case_sensitive: bool,
+    /// Whether a partition column that only directories name, such as `p=1`, gets a type that
+    /// all its values have (`spark.sql.sources.partitionColumnTypeInference.enabled`). It is a
+    /// string otherwise.
+    pub infer_partition_types: bool,
+    /// Whether the text of a timestamp without a time zone stands for one of that type
+    /// (`spark.sql.timestampType=TIMESTAMP_NTZ`), and not for one in the session's time zone.
+    pub infer_timestamp_ntz: bool,
+}
+
+impl Default for ReadSettings {
+    fn default() -> Self {
+        Self {
+            case_sensitive: false,
+            infer_partition_types: true,
+            infer_timestamp_ntz: false,
+        }
+    }
 }
 
 impl SourceInfo {
@@ -453,11 +481,35 @@ pub trait DataSource: Send + Sync {
         None
     }
 
+    /// The `source` that this data source created with those of its metadata columns that `names`
+    /// has, in lower case, after the columns of its schema. Such a column says something of a
+    /// row that is not in its data, such as where it is stored; a query reads it by its name,
+    /// which begins with an underscore, and `*` leaves it out.
+    fn with_metadata_columns(
+        &self,
+        source: &Arc<dyn TableSource>,
+        _names: &HashSet<String>,
+    ) -> Result<Arc<dyn TableSource>> {
+        Ok(Arc::clone(source))
+    }
+
     /// Whether a logical plan over the source `a` that this data source created is the plan over
     /// `b` as well: they agree in everything that planning can read of them. A data source that
     /// cannot tell says no, and no plan of its reads is kept for later queries.
     fn plans_alike(&self, _a: &Arc<dyn TableSource>, _b: &Arc<dyn TableSource>) -> bool {
         false
+    }
+
+    /// The partitions of `source` that this data source created: the distinct values of its
+    /// partition columns, as it has them in directories, one row for each. A table without
+    /// partition columns gives no column. `None` if the data source does not manage its tables'
+    /// partitions in this way.
+    async fn partitions(
+        &self,
+        _source: &Arc<dyn TableSource>,
+        _ctx: &dyn Session,
+    ) -> Result<Option<RecordBatch>> {
+        Ok(None)
     }
 
     /// What tells whether `scan`, of a source that this data source created, would be planned as

@@ -1,7 +1,7 @@
 //! Iceberg metadata relations.
 
 mod entries;
-mod files;
+pub(crate) mod files;
 mod history;
 mod kind;
 mod manifests;
@@ -841,6 +841,7 @@ mod tests {
             "all_entries",
             "position_deletes",
             "statistics",
+            "changes",
         ];
         assert_eq!(
             IcebergMetadataRelationType::ALL

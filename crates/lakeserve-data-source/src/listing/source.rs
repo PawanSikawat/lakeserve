@@ -4,12 +4,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{
-    Extension, LogicalPlan, LogicalPlanBuilder, TableScan, TableSource,
+    Expr, Extension, LogicalPlan, LogicalPlanBuilder, TableScan, TableSource,
 };
 use datafusion::physical_expr::{LexRequirement, Partitioning};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
@@ -20,6 +21,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
+use lakeserve_common_datafusion::catalog::CatalogPartitionField;
 use lakeserve_source::datasource::{
     DataSource, FileSample, OptionLayer, SinkInfo, SinkMode, SourceInfo, find_path_in_options,
     get_partition_columns_and_file_schema,
@@ -27,13 +29,15 @@ use lakeserve_source::datasource::{
 use object_store::{ObjectMeta, ObjectStore};
 use url::Url;
 
+use crate::listing::partition_types::PartitionTypes;
+use crate::listing::partitions::{partitions, with_partition_texts};
 use crate::listing::planner::kept_files_for_scan;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig};
 use crate::listing::utils::{
     infer_partitions, inferred_partition_fields, remove_partition_collisions,
     rewrite_unsupported_fields, sample_listing_files, validate_partitions,
 };
-use crate::listing::write::{FileWriteNode, FileWriteOptions};
+use crate::listing::write::{ExistingFiles, FileWriteNode, FileWriteOptions};
 use crate::resolve_listing_urls;
 use crate::url::{PathGlobFilter, resolve_listing_writer_url};
 
@@ -72,6 +76,16 @@ pub trait ReadFormat: Any + Debug + Send + Sync + 'static {
         files: &[ListingFileSample<'_>],
         compression: CompressionTypeVariant,
     ) -> Result<SchemaRef>;
+
+    /// The file schema when only the names of its columns matter, whatever types it has.
+    async fn infer_names(
+        &self,
+        ctx: &dyn Session,
+        files: &[ListingFileSample<'_>],
+        compression: CompressionTypeVariant,
+    ) -> Result<SchemaRef> {
+        self.infer_schema(ctx, files, compression).await
+    }
 
     /// Infer file-level metadata needed for planning.
     /// The metadata includes statistics and ordering. The listing planner
@@ -199,6 +213,17 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         }
     }
 
+    async fn partitions(
+        &self,
+        source: &Arc<dyn TableSource>,
+        ctx: &dyn Session,
+    ) -> Result<Option<RecordBatch>> {
+        match source.downcast_ref::<ListingTableSource>() {
+            Some(source) => partitions(source, ctx).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn planned_files(
         &self,
         scan: &TableScan,
@@ -225,7 +250,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             bucket_by: _,
             sort_order,
             options,
-            read_case_sensitive,
+            settings,
         } = info;
 
         let read_format = T::read(ctx, options)?;
@@ -245,11 +270,11 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                             .infer_schema(ctx, &sampled_files, compression)
                             .await?,
                     )
-                } else if read_case_sensitive {
+                } else if settings.case_sensitive {
                     None
                 } else {
                     read_format
-                        .infer_schema(ctx, &sampled_files, compression)
+                        .infer_names(ctx, &sampled_files, compression)
                         .await
                         .ok()
                 };
@@ -257,7 +282,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 // columns case-insensitively by default (`spark.sql.caseSensitive=false`).
                 // Reconcile the user column names to the physical names up front so that both
                 // the file stats and reader (which resolve columns by exact name) find the data.
-                let schema = if read_case_sensitive {
+                let schema = if settings.case_sensitive {
                     schema
                 } else if let Some(physical) = &physical {
                     reconcile_schema_names_case_insensitive(schema, physical)?
@@ -306,7 +331,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 // the directory value, as Spark does. Otherwise the table has a duplicate field.
                 let width = schema.fields().len();
                 let schema =
-                    remove_partition_collisions(schema, &partition_by, read_case_sensitive);
+                    remove_partition_collisions(schema, &partition_by, settings.case_sensitive);
                 // A positional decoder would silently shift every later column.
                 if schema.fields().len() != width && !matches!(T::name(), "parquet" | "json") {
                     return plan_err!(
@@ -315,9 +340,17 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     );
                 }
 
-                // TODO: infer concrete partition types from observed values to match
-                //   the `spark.sql.sources.partitionColumnTypeInference.enabled` option.
-                let partition_fields = inferred_partition_fields(partition_by);
+                let types = match settings.infer_partition_types {
+                    true => {
+                        let found = PartitionTypes::new(ctx, &partition_by, settings);
+                        found
+                            .infer(ctx, &sampled_files, path_glob_filter.as_ref())
+                            .await?
+                    }
+                    false => vec![DataType::Utf8; partition_by.len()],
+                };
+                let partition_fields =
+                    inferred_partition_fields(partition_by.into_iter().zip(types));
                 (schema, partition_fields)
             }
         };
@@ -368,25 +401,34 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             return not_impl_err!("partition transforms for writing listing data source");
         }
         let url = resolve_listing_writer_url(path.clone())?;
-        let overwrite = match mode {
+        let existing = match mode {
             SinkMode::ErrorIfExists => {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)
                     || (catalog_managed && listing_target_nonempty(ctx, &url).await?)
                 {
                     return plan_err!("listing table path already exists: {path}");
                 }
-                false
+                ExistingFiles::Keep
             }
             SinkMode::IgnoreIfExists => {
                 if listing_target_exists(ctx, &url).await? {
                     return LogicalPlanBuilder::empty(false).build();
                 }
-                false
+                ExistingFiles::Keep
             }
-            SinkMode::Append => false,
-            SinkMode::Overwrite | SinkMode::Replace => true,
-            mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
+            SinkMode::Append => ExistingFiles::Keep,
+            SinkMode::Overwrite | SinkMode::Replace => ExistingFiles::Replace,
+            // All of a table without partitions is the one partition that every write has rows for.
+            SinkMode::OverwritePartitions if partition_by.is_empty() => ExistingFiles::Replace,
+            SinkMode::OverwritePartitions => ExistingFiles::ReplaceWritten,
+            SinkMode::OverwriteIf { condition } => {
+                ExistingFiles::ReplaceIf(partition_condition(condition.expr, &partition_by)?)
+            }
+            SinkMode::AppendUnless { condition } => {
+                ExistingFiles::KeepUnless(partition_condition(condition.expr, &partition_by)?)
+            }
         };
+        let input = with_partition_texts(ctx, input, &partition_by)?;
         let write_format = T::write(ctx, options)?;
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(FileWriteNode::new(
@@ -394,7 +436,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 FileWriteOptions {
                     format: Arc::new(write_format),
                     url,
-                    overwrite,
+                    existing,
                     partition_by,
                     sort_by: sort_order,
                 },
@@ -402,6 +444,22 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         }))
     }
 }
+
+/// `condition`, which must be over the partition columns alone: it chooses among the files without
+/// reading them.
+fn partition_condition(condition: Expr, partition_by: &[CatalogPartitionField]) -> Result<Expr> {
+    for column in condition.column_refs() {
+        if !partition_by.iter().any(|by| by.column == column.name) {
+            return not_impl_err!(
+                "overwriting a table of files by a condition on `{}`, which is not one of its \
+                 partition columns",
+                column.name
+            );
+        }
+    }
+    Ok(condition)
+}
+
 async fn listing_target_exists(ctx: &dyn Session, url: &Url) -> Result<bool> {
     // For file systems, treat the target as existing even if it is an empty directory.
     if url.scheme() == "file"

@@ -1,11 +1,13 @@
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionContext;
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_catalog::session_variable::SessionVariables;
 use lakeserve_common::spec;
 use lakeserve_common::utils::datetime::get_system_timezone;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -14,6 +16,7 @@ use lakeserve_common_datafusion::options::{
 };
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, TARGET_PARTITIONS};
 use lakeserve_common_datafusion::utils::datetime::config_time_zone;
+use lakeserve_plan::error::PlanError;
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_sql_analyzer::parser::parse_native_config_value;
 use log::warn;
@@ -108,6 +111,19 @@ pub(crate) async fn handle_sql_config(
     }
     if let spec::CommandNode::SetVariable { variable, .. } = &command.node {
         check_name_case(ctx, variable)?;
+        let parts: Vec<_> = variable.split('.').collect();
+        if let Ok(manager) = ctx.extension::<CatalogManager>()
+            && let Some(name) = SessionVariables::unqualified(&parts)
+            && manager
+                .session_variables()
+                .find(name)
+                .map_err(PlanError::from)?
+                .is_some()
+        {
+            return Err(SparkError::AnalysisError(format!(
+                "{variable} is a variable: set it with SET VARIABLE {variable} = ..."
+            )));
+        }
     }
     match &command.node {
         spec::CommandNode::SetVariable { variable, .. }
@@ -140,17 +156,35 @@ pub(crate) async fn handle_sql_config(
                     value: Some(value.clone()),
                 }],
             )?;
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("key", DataType::Utf8, false),
-                Field::new("value", DataType::Utf8, false),
-            ]));
-            Ok(Some(RecordBatch::try_new(
-                schema,
-                vec![
-                    Arc::new(StringArray::from(vec![variable.as_str()])),
-                    Arc::new(StringArray::from(vec![value.as_str()])),
-                ],
-            )?))
+            Ok(Some(settings_batch(vec![(variable.clone(), value)])?))
+        }
+        spec::CommandNode::ShowVariables { variable } => {
+            let spark = ctx.extension::<SparkSession>()?;
+            let mut settings = BTreeMap::new();
+            match variable {
+                Some(key) => {
+                    let value = if is_native_option(ctx, key) {
+                        NativeOptions::new(ctx).get(key).flatten()
+                    } else {
+                        // It fails for a key without a value and without a default.
+                        spark.get_config(key).ok().flatten()
+                    };
+                    let value = value.unwrap_or_else(|| "<undefined>".to_string());
+                    settings.insert(key.clone(), value);
+                }
+                None => {
+                    let native = NativeOptions::new(ctx);
+                    for key in spark.native_config_keys()? {
+                        let value = native.get(&key).flatten().unwrap_or_default();
+                        settings.insert(key, value);
+                    }
+                    for ConfigKeyValue { key, value } in spark.get_all_config(None)? {
+                        settings.insert(key, value.unwrap_or_default());
+                    }
+                }
+            }
+            spark.plan_config()?.redact(&mut settings)?;
+            Ok(Some(settings_batch(settings.into_iter().collect())?))
         }
         spec::CommandNode::ResetVariable { variable } => {
             let spark = ctx.extension::<SparkSession>()?;
@@ -198,6 +232,22 @@ pub(crate) async fn handle_sql_config(
         }
         _ => Ok(None),
     }
+}
+
+/// The rows that Spark's `SET` returns: settings with their values.
+fn settings_batch(settings: Vec<(String, String)>) -> SparkResult<RecordBatch> {
+    let schema = Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("value", DataType::Utf8, false),
+    ]);
+    let (keys, values): (Vec<_>, Vec<_>) = settings.into_iter().unzip();
+    Ok(RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(StringArray::from(keys)),
+            Arc::new(StringArray::from(values)),
+        ],
+    )?)
 }
 
 /// Whether `key` names an option of the session's DataFusion configuration, DataFusion's own or a
@@ -571,6 +621,7 @@ pub(crate) fn handle_config_is_modifiable(
 mod tests {
     use std::time::Duration;
 
+    use datafusion::arrow::array::AsArray;
     use datafusion::common::extensions_options;
     use datafusion::config::{ConfigExtension, ConfigOptions};
     use datafusion::prelude::SessionConfig;
@@ -758,6 +809,46 @@ mod tests {
         });
         handle_sql_config(&ctx, &set).await.unwrap();
         assert_eq!(ctx.state().config().batch_size(), 1024);
+    }
+
+    #[tokio::test]
+    async fn set_without_a_value_shows_settings() {
+        let ctx = spark_context();
+        for (variable, value) in [
+            ("my.own", "5"),
+            ("my.password", "x"),
+            ("test.threshold", "7"),
+        ] {
+            let set = command(spec::CommandNode::SetVariable {
+                variable: variable.to_string(),
+                value: value.to_string(),
+            });
+            handle_sql_config(&ctx, &set).await.unwrap();
+        }
+        let show = async |variable: Option<&str>| {
+            let show = command(spec::CommandNode::ShowVariables {
+                variable: variable.map(str::to_string),
+            });
+            let batch = handle_sql_config(&ctx, &show).await.unwrap().unwrap();
+            let columns = [0, 1].map(|index| batch.column(index).as_string::<i32>());
+            let rows =
+                (0..batch.num_rows()).map(|row| columns.map(|column| column.value(row)).join("="));
+            rows.collect::<Vec<_>>()
+        };
+        for (key, expected) in [
+            ("my.own", "my.own=5"),
+            ("test.threshold", "test.threshold=7"),
+            ("spark.sql.ansi.enabled", "spark.sql.ansi.enabled=true"),
+            ("spark.sql.nope", "spark.sql.nope=<undefined>"),
+            ("my.password", "my.password=*********(redacted)"),
+        ] {
+            assert_eq!(show(Some(key)).await, [expected]);
+        }
+        let all = show(None).await;
+        for setting in ["my.own=5", "test.threshold=7"] {
+            assert!(all.iter().any(|x| x == setting), "{all:?}");
+        }
+        assert!(all.is_sorted());
     }
 
     #[tokio::test]

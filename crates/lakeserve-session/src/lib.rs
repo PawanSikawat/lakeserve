@@ -35,13 +35,19 @@ mod tests {
     use lakeserve_sql_analyzer::statement::from_ast_statement;
     use lakeserve_system_store::catalog::SystemCatalog;
 
+    mod add_files;
     mod aggregate_arguments;
     mod arguments_by_name;
+    mod array_items;
+
+    mod altered_views;
     mod batch_shapes;
+    mod branch_writes;
     mod cache_table;
     mod case_nullability;
     mod cast_functions;
     mod casts_of_nested_values;
+    mod changelog_view;
     mod column_groups;
     mod common_types;
     mod computed_nans;
@@ -50,83 +56,126 @@ mod tests {
     mod create_table_like;
 
     mod correlated_subqueries;
+    mod csv_file_options;
     mod cte_names;
+    mod databases;
     mod date_arithmetic;
-
     mod described_queries;
+
+    mod dates_and_numbers;
+    mod datetime_operands;
     mod empty_inputs;
+    mod execute_immediate;
     mod expire_snapshots;
     mod file_counts;
     mod file_ordering;
     mod files_relation;
     mod fingerprint;
+
+    mod first_snapshot;
+    mod formatted_values;
+    mod function_argument_types;
     mod function_rows;
     mod functions;
     mod functions_below_joins;
     mod generators_over_aggregates;
     mod grouping_sets;
     mod hexadecimal_numbers;
+    mod iceberg_changes;
+    mod incremental_reads;
 
     mod having_conditions;
     mod insert;
     mod insert_into_several_tables;
     mod insert_partition;
+    mod interval_units;
     mod joined_ranges;
+    mod json_file_options;
     mod kept_plans;
     mod lateral_joins;
     mod lateral_views;
 
     mod listed_grouping_sets;
     mod listing_reads;
+    mod live_views;
     mod local_drop;
     mod map_fields;
     mod materialize_index;
     mod math_edges;
     mod merge_on_read;
     mod metadata_cleanup;
+    mod metadata_columns;
     mod metadata_tables;
 
+    mod object_errors;
+    mod object_storage_layout;
     mod ordered_aggregates_over_windows;
     mod percentile_frequency;
     mod pipe_syntax;
 
     mod overlay;
+    mod partition_types;
+    mod partitions;
 
     mod modes;
+
+    mod partition_overwrite;
     mod pivoting;
+    mod pivots_after_aliases;
     mod plan_approval;
     mod pruning;
     mod qualifying_groups;
     mod range_arguments;
     mod recursive_ctes;
+    mod register_table;
     mod reuse;
     mod rewrite_data_files;
+    mod rewrite_manifests;
     mod rewrite_memory;
     mod sentences;
+
+    mod row_samples;
     mod server_plans;
+
+    mod session_variables;
+
+    mod session_windows;
     mod sf100;
     mod sliding_aggregates;
+    mod snapshot_properties;
     mod star_arguments;
 
     mod sql_keywords;
 
     mod stack_rows;
+
+    mod special_datetimes;
     mod statistics_on_write;
     mod storage_credentials;
+    mod stored_binary;
     mod string_arguments;
+    mod string_function_arguments;
     mod struct_comparisons;
+    mod table_options;
     mod tables;
     mod temporary_view_names;
 
+    mod text_files;
     mod text_of_structs;
     mod text_readers;
     mod time_travel;
     mod try_arithmetic;
     mod unix_time;
+
+    mod variant_casts;
+
+    mod unordered_types;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;
     mod window_keys;
+    mod write_audit_publish;
+    mod written_text_files;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {
         create_session_of(memory_catalog()?, Arc::default())

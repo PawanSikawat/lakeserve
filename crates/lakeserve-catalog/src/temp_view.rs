@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use datafusion_expr::LogicalPlan;
-use lakeserve_common_datafusion::catalog::{TableColumnStatus, TemporaryViewSource};
+use lakeserve_common_datafusion::catalog::{TableColumnStatus, TemporaryViewSource, ViewPlan};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::provider::{CreateTemporaryViewColumnOptions, CreateTemporaryViewOptions};
@@ -10,7 +9,7 @@ use crate::utils::match_pattern;
 
 #[derive(Debug, Clone)]
 pub struct TemporaryView {
-    plan: Arc<LogicalPlan>,
+    plan: ViewPlan,
     columns: Vec<TableColumnStatus>,
     comment: Option<String>,
     properties: Vec<(String, String)>,
@@ -18,7 +17,7 @@ pub struct TemporaryView {
 }
 
 impl TemporaryView {
-    pub fn plan(&self) -> &Arc<LogicalPlan> {
+    pub fn plan(&self) -> &ViewPlan {
         &self.plan
     }
 
@@ -142,15 +141,33 @@ impl TemporaryViewManager {
         Ok(())
     }
 
-    pub fn drop_view(&self, name: &str, if_exists: bool) -> CatalogResult<()> {
+    pub fn rename_view(&self, name: &str, to: &str) -> CatalogResult<()> {
+        let to = to.to_lowercase();
         let mut views = self.write()?;
-        if views.remove(&name.to_lowercase()).is_none() && !if_exists {
+        if views.contains_key(&to) {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::TemporaryView,
+                to,
+            ));
+        }
+        let view = views.remove(&name.to_lowercase()).ok_or_else(|| {
+            CatalogError::NotFound(CatalogObject::TemporaryView, name.to_string())
+        })?;
+        views.insert(to, view);
+        Ok(())
+    }
+
+    /// Drops the view, if there is one, and returns whether there was.
+    pub fn drop_view(&self, name: &str, if_exists: bool) -> CatalogResult<bool> {
+        let mut views = self.write()?;
+        let existed = views.remove(&name.to_lowercase()).is_some();
+        if !existed && !if_exists {
             return Err(CatalogError::NotFound(
                 CatalogObject::TemporaryView,
                 name.to_string(),
             ));
         }
-        Ok(())
+        Ok(existed)
     }
 
     pub fn get_view(&self, name: &str) -> CatalogResult<Arc<TemporaryView>> {

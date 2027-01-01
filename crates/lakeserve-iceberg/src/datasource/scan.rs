@@ -87,6 +87,7 @@ use crate::utils::conversions::{primitive_to_scalar_default, to_scalar};
 use crate::utils::{external_error, get_object_store_from_session, parse_table_uri};
 
 pub(crate) mod answered;
+pub(crate) mod changes;
 pub(crate) mod clustering;
 mod column_groups;
 mod delete_manifests;
@@ -97,6 +98,7 @@ mod frequencies;
 pub(crate) mod list_files;
 mod listed;
 mod listing;
+mod metadata_columns;
 mod planned_files;
 mod planning;
 pub(crate) mod read_files;
@@ -105,11 +107,13 @@ pub(crate) mod snapshot_files;
 mod statistics;
 mod value_index;
 
+use changes::Changes;
 use column_groups::snapshot_column_groups;
 use equality::{FirstFile, LateScan};
 pub(crate) use frequencies::FrequentItems;
 use frequencies::{FrequencyStatistics, FrequentColumns};
 use lakeserve_common_datafusion::statistics::{decoded_size_estimate, estimates_unread};
+use metadata_columns::MetadataColumn;
 pub use planned_files::PlannedFiles;
 use planned_files::{Answer, FileDeletes, FilesReuse, ScannedFiles};
 pub use planning::IcebergFileScanTask;
@@ -167,6 +171,8 @@ pub struct IcebergScan {
     file_column_name: Option<String>,
     /// Optional file-local row-index metadata column for row-level write planning.
     row_index_column_name: Option<String>,
+    /// The columns of Iceberg's metadata that a query reads after the table's own.
+    metadata_columns: Vec<MetadataColumn>,
     /// Candidate-file selection only; never a row filter on the rewrite input.
     copy_on_write_predicate: Option<Expr>,
     /// Preserve physical file reads when expressions require input-file provenance.
@@ -189,6 +195,9 @@ pub struct IcebergScan {
     index_config: Option<crate::equality_index::IndexConfig>,
     /// `TABLESAMPLE SYSTEM`: the data files the scan reads, with their deletes.
     file_sample: Option<FileSample>,
+    /// A read of the files that snapshots changed, rather than of those that the table has after
+    /// one.
+    changes: Option<Changes>,
     /// The first rows in an order that a top-N above the scan keeps, which only some files may
     /// hold.
     top_n: Option<TopNFiles>,
@@ -223,6 +232,17 @@ impl IcebergScan {
     pub(crate) fn with_file_sample(mut self, sample: FileSample) -> Self {
         self.file_sample = Some(sample);
         self
+    }
+
+    /// The scan reading only the files that `changes`, if given, has.
+    pub(crate) fn with_changes(mut self, changes: Option<Changes>) -> Self {
+        self.changes = changes;
+        self
+    }
+
+    /// Whether the scan reads all files of its snapshot, as far as its filters need them.
+    fn reads_snapshot(&self) -> bool {
+        self.file_sample.is_none() && self.changes.is_none()
     }
 
     /// The scan reading only the files that may hold the first rows of `top_n`, which a top-N
@@ -263,7 +283,7 @@ impl IcebergScan {
     /// The rows of the snapshot as its summary counts them, when no delete file can remove any:
     /// what an unfiltered `COUNT(*)` returns, without reading the manifests.
     pub(crate) fn summary_row_count(&self) -> Option<usize> {
-        if self.file_sample.is_some() {
+        if !self.reads_snapshot() {
             return None;
         }
         let summary = &self.snapshot.as_ref()?.summary.additional_properties;
@@ -275,9 +295,9 @@ impl IcebergScan {
 
     /// The table version the scan reads, which its files carry for the optimizer's history.
     fn scan_table(&self) -> Option<ScanTable> {
-        // A sample, and a read with storage credentials of its own, neither record nor read the
+        // A part of a snapshot, and a read with storage credentials of its own, neither record nor read the
         // history that reads of other sessions share.
-        if self.file_sample.is_some() || self.is_scoped() {
+        if !self.reads_snapshot() || self.is_scoped() {
             return None;
         }
         let snapshot = self.snapshot.as_ref()?;
@@ -293,9 +313,7 @@ impl IcebergScan {
     }
 
     pub(crate) fn metadata_aggregate_enabled(&self) -> bool {
-        self.file_column_name.is_none()
-            && self.row_index_column_name.is_none()
-            && self.copy_on_write_predicate.is_none()
+        !self.names_rows() && self.copy_on_write_predicate.is_none()
     }
 
     fn statistic_scalar(
@@ -377,6 +395,7 @@ impl IcebergScan {
             bloom_workload_table: None,
             index_config: None,
             file_sample: None,
+            changes: None,
             top_n: None,
             unanswered: None,
             streamed: None,
@@ -388,6 +407,7 @@ impl IcebergScan {
             arrow_schema,
             file_column_name: None,
             row_index_column_name: None,
+            metadata_columns: vec![],
             copy_on_write_predicate: None,
         })
     }
@@ -437,6 +457,7 @@ impl IcebergScan {
             bloom_workload_table: None,
             index_config: None,
             file_sample: None,
+            changes: None,
             top_n: None,
             unanswered: None,
             streamed: None,
@@ -448,6 +469,7 @@ impl IcebergScan {
             arrow_schema,
             file_column_name: None,
             row_index_column_name: None,
+            metadata_columns: vec![],
             copy_on_write_predicate: None,
         })
     }
@@ -521,6 +543,14 @@ impl IcebergScan {
         Ok(self)
     }
 
+    /// Whether the scan has columns beside the table's, which say of each row where it is stored
+    /// and come from no column of its files.
+    pub(crate) fn names_rows(&self) -> bool {
+        self.file_column_name.is_some()
+            || self.row_index_column_name.is_some()
+            || !self.metadata_columns.is_empty()
+    }
+
     pub(crate) fn has_row_lineage(&self) -> bool {
         self.format_version == crate::spec::FormatVersion::V3
     }
@@ -577,7 +607,7 @@ impl IcebergScan {
         let snapshot = |scan: &Self| scan.snapshot.as_ref().map(Snapshot::snapshot_id);
         let refined = |scan: &Self| {
             scan.is_scoped()
-                || scan.file_sample.is_some()
+                || !scan.reads_snapshot()
                 || scan.copy_on_write_predicate.is_some()
                 || scan.top_n.is_some()
                 || scan.unanswered.is_some()
@@ -607,8 +637,7 @@ impl IcebergScan {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Option<Arc<PlannedFiles>>> {
-        if self.file_column_name.is_some()
-            || self.row_index_column_name.is_some()
+        if self.names_rows()
             || self.unanswered.is_some()
             // Planning notes the lookups of a table that chooses its Bloom filters by them.
             || (self.bloom_workload_table.is_some() && !filters.is_empty())
@@ -1641,6 +1670,11 @@ impl IcebergScan {
             )));
         };
 
+        if !self.metadata_columns.is_empty() {
+            return self
+                .scan_with_metadata_columns(session, projection, filters, limit)
+                .await;
+        }
         if self.file_column_name.is_some() || self.row_index_column_name.is_some() {
             return self
                 .scan_with_merge_metadata(session, projection, filters, limit)
@@ -2611,6 +2645,12 @@ impl IcebergScan {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         if self.file_column_name.is_some() || self.row_index_column_name.is_some() {
             return Ok(vec![TableProviderFilterPushDown::Unsupported; filter.len()]);
+        }
+        if !self.metadata_columns.is_empty() {
+            return Ok(filter
+                .iter()
+                .map(|filter| self.classify_with_metadata_columns(filter))
+                .collect());
         }
         Ok(filter
             .iter()

@@ -4,10 +4,10 @@ use arrow::datatypes::{Schema, SchemaRef};
 use dashmap::{DashMap, Entry};
 use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use lakeserve_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
-    CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions, CreateViewColumnOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
-    plain_lakehouse_create_table_metadata_requirement,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
+    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropViewOptions, Namespace, plain_lakehouse_create_table_metadata_requirement,
 };
 use lakeserve_catalog::utils::quote_namespace_if_needed;
 use lakeserve_common_datafusion::catalog::{
@@ -29,6 +29,7 @@ pub struct MemoryCatalogProvider {
     name: String,
     default_namespace: Namespace,
     databases: DashMap<Namespace, MemoryDatabase>,
+    is_of_one_session: bool,
 }
 
 impl MemoryCatalogProvider {
@@ -56,7 +57,14 @@ impl MemoryCatalogProvider {
             name,
             databases,
             default_namespace: initial_database,
+            is_of_one_session: false,
         }
+    }
+
+    /// The catalog of one session, which no other session gets.
+    pub fn of_one_session(mut self) -> Self {
+        self.is_of_one_session = true;
+        self
     }
 
     fn apply_table_alterations(
@@ -222,10 +230,9 @@ impl MemoryCatalogProvider {
                             let found = properties.iter().any(|(k, _)| k == key)
                                 || (key == "comment" && comment.is_some());
                             if !found && !if_exists {
-                                return Err(CatalogError::NotFound(
-                                    CatalogObject::Table,
-                                    format!("property '{key}' not found on table '{table}'"),
-                                ));
+                                return Err(CatalogError::InvalidArgument(format!(
+                                    "property '{key}' not found on table '{table}'"
+                                )));
                             }
                             if key == "comment" {
                                 *comment = None;
@@ -283,6 +290,10 @@ fn validate_create_table_options(
 impl CatalogProvider for MemoryCatalogProvider {
     fn get_name(&self) -> &str {
         &self.name
+    }
+
+    fn is_of_one_session(&self) -> bool {
+        self.is_of_one_session
     }
 
     fn default_namespace(&self) -> Namespace {
@@ -359,6 +370,33 @@ impl CatalogProvider for MemoryCatalogProvider {
             .collect())
     }
 
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let Some(mut entry) = self.databases.get_mut(database) else {
+            return Err(CatalogError::NotFound(
+                CatalogObject::Database,
+                quote_namespace_if_needed(database),
+            ));
+        };
+        let status = &mut entry.status;
+        match options {
+            AlterDatabaseOptions::SetComment { comment } => status.comment = comment,
+            AlterDatabaseOptions::SetLocation { location } => status.location = Some(location),
+            AlterDatabaseOptions::SetProperties { properties } => {
+                let is_set = |key: &str| properties.iter().any(|(k, _)| k == key);
+                status.properties.retain(|(key, _)| !is_set(key));
+                status.properties.extend(properties);
+            }
+            AlterDatabaseOptions::UnsetProperties { keys } => {
+                status.properties.retain(|(key, _)| !keys.contains(key));
+            }
+        }
+        Ok(())
+    }
+
     async fn drop_database(
         &self,
         database: &Namespace,
@@ -368,9 +406,8 @@ impl CatalogProvider for MemoryCatalogProvider {
         match self.databases.entry(database.clone()) {
             Entry::Occupied(entry) => {
                 if !cascade && (!entry.get().tables.is_empty() || !entry.get().views.is_empty()) {
-                    return Err(CatalogError::InvalidArgument(format!(
-                        "Cannot drop non-empty database '{}', use CASCADE",
-                        quote_namespace_if_needed(database),
+                    return Err(CatalogError::SchemaNotEmpty(quote_namespace_if_needed(
+                        database,
                     )));
                 }
                 let _ = entry.remove_entry();

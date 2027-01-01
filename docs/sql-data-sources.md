@@ -19,8 +19,8 @@ You can also use `CREATE TABLE ... USING <format> OPTIONS (...)`. Pass options w
 snake_case alias.
 
 > **Unknown and unsupported option keys are silently ignored.** This includes keys listed as Not
-> implemented, misspelled keys and Spark options Lakeserve lacks (such as JSON `multiLine` or CSV
-> `dateFormat`). The read uses the default behaviour. An invalid value for an implemented option
+> implemented, misspelled keys and Spark options Lakeserve lacks (such as `locale` or
+> `samplingRatio`). The read uses the default behaviour. An invalid value for an implemented option
 > is an error.
 
 ## Reading files by path
@@ -42,7 +42,8 @@ glob, on the local file system or S3 (see [where files are read from](#where-fil
   (`events.csv.gz` is CSV). A path without one of these, such as a directory, needs
   `read_files(path, format => '...')`.
 - Each further string argument is another path. Named arguments (`key => value`) are the format's
-  read options below, with constant values.
+  read options below, with constant values, and `schema => 'id INT, name STRING'` gives the columns
+  instead of reading them from the files.
 - Unlike ``<format>.`path` `` and `spark.read`, the functions and quoted paths read CSV with
   `header` and `inferSchema` on, unless their arguments say otherwise.
 - `read_iceberg(path)` reads the Iceberg table at `path`, as `spark.read.format("iceberg")` does.
@@ -53,7 +54,7 @@ glob, on the local file system or S3 (see [where files are read from](#where-fil
 |---|---|---|---|
 | `parquet` | Yes | Yes | Stable |
 | `csv` | Yes | Yes | Stable |
-| `json` | Yes, newline-delimited only | Yes, newline-delimited | Experimental |
+| `json` | Yes | Yes, newline-delimited | Experimental |
 | `text` | Yes | Yes | Stable |
 | `binaryFile` | Yes | No (error) | Stable |
 | `avro` | No (error) | No (error) | Not implemented |
@@ -108,8 +109,8 @@ This location is for tests only and may change without notice:
 The `file` scheme and paths without a scheme use the server's file system with the server
 process's permissions. Any client that can run a query can read any file the server can read
 (``SELECT * FROM text.`/etc/passwd` ``) and write into any directory the server can write. An
-`overwrite` first deletes everything under the target path, whatever its format. Run the server
-as a user whose file access is limited to what clients may see and change.
+`overwrite` deletes everything under the target path, whatever its format. Run the server as a
+user whose file access is limited to what clients may see and change.
 
 ## Paths, partitions and writes
 
@@ -117,15 +118,24 @@ as a user whose file access is limited to what clients may see and change.
   `[^abc]`, `{a,b}`). Names starting with `.`, or with `_` and no `=`, are skipped, except
   `_metadata` and `_common_metadata`.
 - Schema, compression and partition columns are inferred from at most the first 10 non-empty
-  files under each path. `key=value` directories become partition columns, typed as strings
-  unless a user-supplied schema says otherwise.
+  files under each path.
+- `key=value` directories become partition columns. Without a user-supplied schema, a column gets
+  the type that all its values have, as in Spark: `INT`, `BIGINT`, `DECIMAL` for greater integers,
+  `DOUBLE`, `DATE` or `TIMESTAMP`, and otherwise `STRING`. With
+  `spark.sql.sources.partitionColumnTypeInference.enabled=false` it is always a `STRING`.
 - A user-supplied schema matches file columns case-insensitively unless the session is
   case-sensitive.
 - A write takes exactly one path, without a glob, and writes a directory of files. `partitionBy`
   writes `key=value` directories. `bucketBy` and partition transforms are rejected.
 - Save modes: `errorifexists` (default) fails if the path exists, `ignore` writes nothing if it
-  exists, `append` adds files, and `overwrite` deletes everything under the path, then writes.
-  Overwrite is not atomic: a failed write leaves the path empty or partly written.
+  exists, `append` adds files, and `overwrite` writes, then deletes what was under the path
+  when it started. So a query may overwrite a path that it reads, and a write that fails keeps
+  the old rows. Overwrite is not atomic: a reader may see old and new files for a moment, and
+  files that a write finished before it failed stay.
+- An overwrite of some partitions of a partitioned table deletes only files in those partitions:
+  with `PARTITION (p = 1)` or `REPLACE WHERE` the ones that match, and with
+  `spark.sql.sources.partitionOverwriteMode=dynamic` or the option `partitionOverwriteMode` the
+  ones it has rows for. `REPLACE WHERE` takes conditions on partition columns only.
 - `CREATE TABLE ... USING <format> OPTIONS (k v)` stores each option as the table property
   `option.k`. Options given at read time win.
 
@@ -227,7 +237,9 @@ These options are accepted and ignored.
   `_c1`, and so on.
 - Empty fields are always read as null.
 - Invalid UTF-8 is replaced with U+FFFD.
-- Blank lines are skipped unless `multiLine` is set.
+- Blank lines are skipped.
+- With types, from `inferSchema` or a schema, a value that is not one of the type of its column is
+  null, and `mode` can have its row left out or the read fail.
 - Compressed files are recognized by extension (`.gz`, `.bz2`, `.xz`, `.zst`), as in Spark,
   whatever `compression` says. Mixed compression in one read fails.
 
@@ -235,31 +247,60 @@ These options are accepted and ignored.
 
 | Property | Default | Meaning | Status |
 |---|---|---|---|
-| `sep` (`delimiter`) | `,` | Field separator, a single character. | Stable |
+| `sep` (`delimiter`) | `,` | Field separator, of one or more characters. | Stable |
 | `header` | `false` | Uses the first line of each file as the column names. | Stable |
-| `inferSchema` (`infer_schema`) | `false` | Infers column types from up to `schemaInferMaxRecords` rows. `false` reads every column as a string. | Stable |
-| `schemaInferMaxRecords` (`schema_infer_max_records`) | `1000` | With `inferSchema`, rows read to infer types, across the sampled files. | Stable |
+| `inferSchema` (`infer_schema`) | `false` | Infers column types as Spark does: `INT`, `BIGINT`, `DECIMAL` (for integers beyond `BIGINT`), `DOUBLE`, `DATE`, `TIMESTAMP`, `BOOLEAN` or `STRING`. `false` reads every column as a string. | Stable |
+| `schemaInferMaxRecords` (`schema_infer_max_records`) | all | With `inferSchema`, rows read to infer types. Without it all rows are read, as in Spark, so that the files are read twice. Give a schema or a number for large files. | Stable |
 | `quote` | `"` | Quote character, a single character. Empty turns quoting off (the quote becomes NUL, `\u0000`, as in Spark). | Stable |
 | `escape` | `\` | In a quoted value, escapes a quote or itself. Elsewhere it is data: `"C:\dir"` reads as `C:\dir`, `"a\"b"` as `a"b`, `"a\\b"` as `a\b`. A doubled quote in a quoted value always reads as one quote (Spark does this only when `escape` is `"`). For RFC 4180 files, set `escape` to `"`. Empty turns escaping off. | Stable |
 | `comment` | none | Lines that start with this character are skipped. | Stable |
 | `nullValue` (`null_value`) | empty | Values equal to this string read as null, for every type and during inference. Empty values are null too. Cannot be combined with `nullRegex`. | Experimental |
 | `nullRegex` (`null_regex`) | none | Lakeserve extension. Values this regular expression matches anywhere read as null (anchor with `^` and `$`). Empty values are null too. Cannot be combined with `nullValue`. An invalid expression is an error. | Experimental |
-| `lineSep` (`line_sep`, `terminator`) | none | Line separator, a single character. By default `\r`, `\r\n` and `\n` all end a line. | Stable |
-| `multiLine` (`multi_line`) | `false` | `true` lets quoted values contain line breaks and reads each file in one piece. Otherwise each line is a row, as in Spark: an open quoted value ends at the line end, and an escape right before it is dropped (`"a\",x` reads as `a",x`, `"abc` as `abc`). | Stable |
-| `allowTruncatedRows` (`allow_truncated_rows`) | `true` | In `PERMISSIVE` mode, fills missing columns of short rows with nulls. `false` fails the read on such a row. | Stable |
-| `mode` | `PERMISSIVE` | `PERMISSIVE` (or any unknown value) fills short rows with nulls and fails on other malformed rows, such as extra fields or unparsable values. `FAILFAST` fails on any malformed row. `DROPMALFORMED` is an error. | Experimental |
+| `lineSep` (`line_sep`, `terminator`) | none | What ends a line, one or two characters. By default `\r`, `\r\n` and `\n` all end a line. A file with a longer one than an ASCII character is read by one thread. | Stable |
+| `multiLine` (`multi_line`) | `false` | `true` lets quoted values contain line breaks, which read as `\n`, and reads each file in one piece. Otherwise each line is a row, as in Spark: an open quoted value ends at the line end, and an escape right before it is dropped (`"a\",x` reads as `a",x`, `"abc` as `abc`). | Stable |
+| `allowTruncatedRows` (`allow_truncated_rows`) | `true` | Lakeserve extension. `false` fails the read on a row with too few fields, whatever the `mode`. | Stable |
+| `mode` | `PERMISSIVE` | For rows with too few or too many fields, and values that are not of the type of their column. `PERMISSIVE` (or any unknown value) reads what is missing or wrong as null and leaves out extra fields, `DROPMALFORMED` leaves the row out, `FAILFAST` fails. Only the columns that a query reads count, unless `columnPruning` is `false`. | Experimental |
+| `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | `_corrupt_record` | The column for the text of such rows, if the schema has it. | Experimental |
+| `dateFormat` (`date_format`) | as in a cast | Date pattern. | Experimental |
+| `timestampFormat` (`timestamp_format`) | as in a cast | Timestamp pattern. | Experimental |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | as in a cast | Pattern of timestamps without time zone. | Experimental |
+| `timeZone` (`time_zone`) | of the session | The time zone of timestamps that do not name one. | Experimental |
+| `preferDate` (`prefer_date`) | `true` | Infers dates as such rather than as timestamps. | Experimental |
+| `nanValue` (`nan_value`), `positiveInf` (`positive_inf`), `negativeInf` (`negative_inf`) | `NaN`, `Inf`, `-Inf` | How these numbers are written. | Experimental |
+| `emptyValue` (`empty_value`) | empty | What a quoted empty value reads as. | Experimental |
+| `ignoreLeadingWhiteSpace` (`ignore_leading_white_space`), `ignoreTrailingWhiteSpace` (`ignore_trailing_white_space`) | `false` | Trims white space around values that are not quoted. | Experimental |
+| `charToEscapeQuoteEscaping` (`char_to_escape_quote_escaping`) | as in Spark | Escape for the escape character. | Experimental |
+| `enforceSchema` (`enforce_schema`) | `true` | `false` fails if the header of a file has other names than the schema. | Experimental |
+| `columnPruning` (`column_pruning`) | `true` | `false` checks the number of fields of each row whatever columns a query reads. | Experimental |
+| `encoding` (`charset`) | `UTF-8` | Character set of the files. Any other than UTF-8 is an error. | Experimental |
 | `pathGlobFilter` (`path_glob_filter`) | none | Reads only files whose names match this glob pattern. | Stable |
 
 ### Write options
 
+Values are written as `to_csv` writes them. Arrays, maps, structs and variants cannot be written. As
+in Spark, a timestamp has three digits after the seconds unless `timestampFormat` says otherwise, and
+a row of one column that is null has no line.
+
 | Property | Default | Meaning | Status |
 |---|---|---|---|
-| `sep` (`delimiter`) | `,` | Field separator, a single character. | Stable |
+| `sep` (`delimiter`) | `,` | Field separator, of one or more characters. | Stable |
 | `header` | `false` | Writes the column names as the first line. | Stable |
 | `nullValue` (`null_value`) | empty | String written for null values. | Stable |
 | `quote` | `"` | Quote character, a single character. Empty writes NUL (`\u0000`) as the quote, as Spark does. Read such files with an empty `quote`. | Stable |
-| `escape` | `\` | Written before a quote or itself in a quoted value: `a"b` becomes `"a\"b"`, `a\"b` becomes `"a\\\"b"`. Any value containing it is quoted (Spark writes `C:\dir`, Lakeserve `"C:\\dir"`, which read back the same). Header names and `nullValue` containing it are quoted but it is not doubled, so a column name ending with it cannot be read back. Set to `"` or empty, quotes are doubled instead (Spark writes NUL as the escape when empty). | Stable |
-| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed`. | Stable |
+| `escape` | `\` | Written before a quote or itself in a quoted value: `a"b` becomes `"a\"b"`, `x,\` becomes `"x,\\"`. Set to `"` or empty, quotes are doubled instead (Spark writes NUL as the escape when empty). | Stable |
+| `emptyValue` (`empty_value`) | `""` | String written for empty strings. | Experimental |
+| `quoteAll` (`quote_all`) | `false` | Quotes every value. Otherwise those with a separator, a quote or a line break are quoted. | Experimental |
+| `escapeQuotes` (`escape_quotes`) | `true` | `false` does not quote a value only because it has a quote. | Experimental |
+| `charToEscapeQuoteEscaping` (`char_to_escape_quote_escaping`) | `escape` | Written before the escape character in a quoted value. | Experimental |
+| `ignoreLeadingWhiteSpace` (`ignore_leading_white_space`), `ignoreTrailingWhiteSpace` (`ignore_trailing_white_space`) | `true` | Trims white space around values, as Spark does for writes. | Experimental |
+| `dateFormat` (`date_format`) | `yyyy-MM-dd` | Date pattern. | Experimental |
+| `timestampFormat` (`timestamp_format`) | `yyyy-MM-dd'T'HH:mm:ss.SSSXXX` | Timestamp pattern. | Experimental |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | `yyyy-MM-dd'T'HH:mm:ss.SSS` | Pattern of timestamps without time zone. | Experimental |
+| `timeZone` (`time_zone`) | of the session | The time zone that timestamps are written in. | Experimental |
+| `lineSep` (`line_sep`, `terminator`) | `\n` | What ends a line, one or two characters. | Experimental |
+| `encoding` (`charset`) | `UTF-8` | Character set of the files. Any other than UTF-8 is an error. | Experimental |
+| `extension` | `csv` | File extension of the files, of letters alone. That of the compression follows it. | Experimental |
+| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed` (`none`). | Stable |
 
 ### Not implemented
 
@@ -267,37 +308,23 @@ These options are accepted and ignored.
 
 | Property | Scope | Meaning in Spark | Status |
 |---|---|---|---|
-| `dateFormat` (`date_format`) | Read, write | Date pattern. | Not implemented |
-| `timestampFormat` (`timestamp_format`) | Read, write | Timestamp pattern. | Not implemented |
-| `timestampNTZFormat` (`timestamp_ntz_format`) | Read, write | Timestamp without time zone pattern. | Not implemented |
-| `timeZone` (`time_zone`) | Read, write | Time zone for timestamps. | Not implemented |
 | `locale` | Read | Locale for dates and timestamps. | Not implemented |
 | `enableDateTimeParsingFallback` (`enable_date_time_parsing_fallback`) | Read | Legacy date and timestamp parsing. | Not implemented |
-| `preferDate` (`prefer_date`) | Read | Infers dates rather than timestamps. | Not implemented |
-| `nanValue` (`nan_value`) | Read | String read as NaN. | Not implemented |
-| `positiveInf` (`positive_inf`) | Read | String read as positive infinity. | Not implemented |
-| `negativeInf` (`negative_inf`) | Read | String read as negative infinity. | Not implemented |
-| `emptyValue` (`empty_value`) | Read, write | String for empty values. | Not implemented |
-| `ignoreLeadingWhiteSpace` (`ignore_leading_white_space`) | Read, write | Trims leading white space. | Not implemented |
-| `ignoreTrailingWhiteSpace` (`ignore_trailing_white_space`) | Read, write | Trims trailing white space. | Not implemented |
-| `enforceSchema` (`enforce_schema`) | Read | Applies the schema without checking the header. | Not implemented |
-| `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | Read | Column that receives malformed rows. | Not implemented |
 | `unescapedQuoteHandling` (`unescaped_quote_handling`) | Read | Handling of unescaped quotes. | Not implemented |
-| `charToEscapeQuoteEscaping` (`char_to_escape_quote_escaping`) | Read, write | Escape for the escape character. | Not implemented |
 | `maxColumns` (`max_columns`) | Read | Maximum number of columns. | Not implemented |
 | `maxCharsPerColumn` (`max_chars_per_column`) | Read | Maximum length of a value. | Not implemented |
 | `samplingRatio` (`sampling_ratio`) | Read | Fraction of rows used for inference. | Not implemented |
-| `encoding` (`charset`) | Read, write | Character set of the files. Files are read and written as UTF-8. | Not implemented |
-| `lineSep` (`line_sep`, `terminator`) | Write | Line separator of written files. Lines end with `\n`. | Not implemented |
 | `compression` (`codec`) | Read | Ignored: each file's extension gives its compression. Any value is accepted, where Spark rejects unknown codecs. | Not implemented |
-| `quoteAll` (`quote_all`) | Write | Quotes every value. | Not implemented |
-| `escapeQuotes` (`escape_quotes`) | Write | `false` leaves values with a quote unquoted. Lakeserve always quotes them. To double quotes instead, set `escape` to `"`. | Not implemented |
-| `extension` | Write | File extension of written files. | Not implemented |
 
 ## JSON
 
-Reads and writes newline-delimited JSON, one object per line. Multi-line documents are not
-supported. A malformed line fails the read. Compressed files are recognized as for CSV.
+Reads and writes newline-delimited JSON, one object per line. Compressed files are recognized as
+for CSV.
+
+Without options, a malformed line fails the read. With any of the options from `mode` on in the
+table below, or a column `_corrupt_record` in the schema, files are read as Spark reads them: a
+line with an array has a row for each element, and the `mode` says what becomes of a malformed
+line. Set `mode` to `PERMISSIVE` to read on past such lines.
 
 ### Read options
 
@@ -306,12 +333,40 @@ supported. A malformed line fails the read. Compressed files are recognized as f
 | `schemaInferMaxRecords` (`schema_infer_max_records`) | `1000` | Number of lines read to infer the schema, across the sampled files. | Stable |
 | `dropFieldIfAllNull` (`drop_field_if_all_null`) | `false` | Drops fields whose values are all null or empty arrays from the inferred schema. | Stable |
 | `pathGlobFilter` (`path_glob_filter`) | none | Reads only files whose names match this glob pattern. | Stable |
+| `mode` | none | For malformed rows, and values that are not of the type of their column. `PERMISSIVE` reads them as NULL, `DROPMALFORMED` leaves the row out, `FAILFAST` fails. | Experimental |
+| `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | `_corrupt_record` | The column for the text of such rows, if the schema has it. An inferred schema has it when the sampled lines need it. | Experimental |
+| `multiLine` (`multi_line`) | `false` | Reads each file as one document: an object, or an array with an object for each row. | Experimental |
+| `lineSep` (`line_sep`, `terminator`) | `\n`, `\r` or `\r\n` | What ends a line. A file with a longer one than an ASCII character is read by one thread. | Experimental |
+| `primitivesAsString` (`primitives_as_string`) | `false` | Infers numbers and booleans as strings. | Experimental |
+| `prefersDecimal` (`prefers_decimal`) | `false` | Infers numbers with a decimal point, and strings that are numbers, as decimals. | Experimental |
+| `inferTimestamp` (`infer_timestamp`) | `false` | Infers strings that are timestamps as such. | Experimental |
+| `dateFormat` (`date_format`) | as in a cast | Date pattern. | Experimental |
+| `timestampFormat` (`timestamp_format`) | as in a cast | Timestamp pattern. | Experimental |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | as in a cast | Pattern of timestamps without time zone. | Experimental |
+| `timeZone` (`time_zone`) | of the session | The time zone of timestamps that do not name one. | Experimental |
+| `allowComments` (`allow_comments`) | `false` | Allows Java and C++ comments. | Experimental |
+| `allowUnquotedFieldNames` (`allow_unquoted_field_names`) | `false` | Allows unquoted field names. | Experimental |
+| `allowSingleQuotes` (`allow_single_quotes`) | `true` | Allows single quotes. | Experimental |
+| `allowNumericLeadingZeros` (`allow_numeric_leading_zeros`) | `false` | Allows leading zeros in numbers. | Experimental |
+| `allowBackslashEscapingAnyCharacter` (`allow_backslash_escaping_any_character`) | `false` | Allows a backslash before any character. | Experimental |
+| `allowUnquotedControlChars` (`allow_unquoted_control_chars`) | `false` | Allows unescaped control characters in strings. | Experimental |
+| `allowNonNumericNumbers` (`allow_non_numeric_numbers`) | `true` | Allows `NaN` and `Infinity` tokens. | Experimental |
+| `encoding` | `UTF-8` | Character set of the files. Any other than UTF-8 is an error. | Experimental |
 
 ### Write options
 
+Rows are written as `to_json` writes them.
+
 | Property | Default | Meaning | Status |
 |---|---|---|---|
-| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed`. | Stable |
+| `ignoreNullFields` (`ignore_null_fields`) | `true` | Leaves fields that are null out of the objects. | Experimental |
+| `dateFormat` (`date_format`) | `yyyy-MM-dd` | Date pattern. | Experimental |
+| `timestampFormat` (`timestamp_format`) | `yyyy-MM-dd'T'HH:mm:ss.SSSXXX` | Timestamp pattern. | Experimental |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | `yyyy-MM-dd'T'HH:mm:ss.SSS` | Pattern of timestamps without time zone. | Experimental |
+| `timeZone` (`time_zone`) | of the session | The time zone that timestamps are written in. | Experimental |
+| `lineSep` (`line_sep`, `terminator`) | `\n` | What ends a line. | Experimental |
+| `encoding` | `UTF-8` | Character set of the files. Any other than UTF-8 is an error. | Experimental |
+| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed` (`none`). | Stable |
 
 ### Not implemented
 
@@ -320,41 +375,23 @@ These options are accepted and ignored.
 | Property | Scope | Meaning in Spark | Status |
 |---|---|---|---|
 | `compression` (`codec`) | Read | Ignored: each file's extension gives its compression. Any value is accepted, where Spark rejects unknown codecs. | Not implemented |
-| `multiLine` (`multi_line`) | Read | Reads one JSON document per file, spanning lines. | Not implemented |
-| `mode` | Read | Handling of malformed records. Malformed lines always fail the read. | Not implemented |
-| `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | Read | Column that receives malformed records. | Not implemented |
-| `primitivesAsString` (`primitives_as_string`) | Read | Infers every primitive value as a string. | Not implemented |
-| `prefersDecimal` (`prefers_decimal`) | Read | Infers floating-point values as decimals. | Not implemented |
-| `allowComments` (`allow_comments`) | Read | Allows Java and C++ comments. | Not implemented |
-| `allowUnquotedFieldNames` (`allow_unquoted_field_names`) | Read | Allows unquoted field names. | Not implemented |
-| `allowSingleQuotes` (`allow_single_quotes`) | Read | Allows single quotes. | Not implemented |
-| `allowNumericLeadingZeros` (`allow_numeric_leading_zeros`) | Read | Allows leading zeros in numbers. | Not implemented |
-| `allowBackslashEscapingAnyCharacter` (`allow_backslash_escaping_any_character`) | Read | Allows a backslash before any character. | Not implemented |
-| `allowUnquotedControlChars` (`allow_unquoted_control_chars`) | Read | Allows unescaped control characters in strings. | Not implemented |
-| `allowNonNumericNumbers` (`allow_non_numeric_numbers`) | Read | Allows `NaN` and `Infinity` tokens. | Not implemented |
-| `dateFormat` (`date_format`) | Read, write | Date pattern. | Not implemented |
-| `timestampFormat` (`timestamp_format`) | Read, write | Timestamp pattern. | Not implemented |
-| `timestampNTZFormat` (`timestamp_ntz_format`) | Read, write | Timestamp without time zone pattern. | Not implemented |
-| `timeZone` (`time_zone`) | Read, write | Time zone for timestamps. | Not implemented |
 | `locale` | Read | Locale for dates and timestamps. | Not implemented |
 | `enableDateTimeParsingFallback` (`enable_date_time_parsing_fallback`) | Read | Legacy date and timestamp parsing. | Not implemented |
-| `encoding` | Read, write | Character set of the files. | Not implemented |
-| `lineSep` (`line_sep`, `terminator`) | Read, write | Line separator. | Not implemented |
 | `samplingRatio` (`sampling_ratio`) | Read | Fraction of records used for inference. | Not implemented |
-| `ignoreNullFields` (`ignore_null_fields`) | Write | Leaves null fields out of written objects. | Not implemented |
 | `useUnsafeRow` (`use_unsafe_row`) | Read | Spark-internal row representation. | Not implemented |
 
 ## Text
 
-Reads each line as a row with one string column, `value`. Writes a single string column as
+Reads each line as a row with one string column, `value`. Bytes that are not UTF-8 are read as
+`U+FFFD`, and a byte order mark at the start of a file is skipped. Writes a single string column as
 lines. More columns fail. Compressed files are recognized as for CSV.
 
 | Property | Scope | Default | Meaning | Status |
 |---|---|---|---|---|
 | `wholeText` (`whole_text`) | Read | `false` | Reads each file as one row. | Stable |
-| `lineSep` (`line_sep`, `terminator`) | Read | none | Line separator, a single character. By default `\r`, `\r\n` and `\n` all end a line. | Stable |
+| `lineSep` (`line_sep`, `terminator`) | Read | none | What ends a line. By default `\r`, `\r\n` and `\n` all end a line. A file with a longer one than an ASCII character is read by one thread. | Stable |
 | `pathGlobFilter` (`path_glob_filter`) | Read | none | Reads only files whose names match this glob pattern. | Stable |
-| `lineSep` (`line_sep`, `terminator`) | Write | `\n` | Line separator written after each row, a single character. | Stable |
+| `lineSep` (`line_sep`, `terminator`) | Write | `\n` | What is written after each row. | Stable |
 | `compression` (`codec`) | Write | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`), `uncompressed` or `none`. | Stable |
 
 ## Binary file

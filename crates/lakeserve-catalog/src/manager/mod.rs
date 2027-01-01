@@ -1,16 +1,18 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use datafusion_expr::{LogicalPlan, ScalarUDF};
+use datafusion_expr::ScalarUDF;
+use lakeserve_common_datafusion::catalog::ViewPlan;
 use lakeserve_common_datafusion::extension::SessionExtension;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::pins::{TableChanges, TablePins};
-use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId, CatalogObjectTracker};
+use crate::manager::tracker::{CatalogFunctionId, CatalogObjectTracker, CatalogViewPlanId};
 use crate::provider::{CatalogProvider, Namespace};
+use crate::session_variable::SessionVariables;
 use crate::temp_view::TemporaryViewManager;
 
-mod cached;
+pub mod cached;
 pub mod catalog;
 pub mod database;
 pub mod function;
@@ -27,6 +29,7 @@ pub mod view;
 pub struct CatalogManager {
     state: Arc<Mutex<CatalogManagerState>>,
     pub(super) temporary_views: TemporaryViewManager,
+    session_variables: Arc<SessionVariables>,
     /// The global temporary views, which every session of the server shares.
     pub(super) global_temporary_views: Arc<TemporaryViewManager>,
     pub(super) tracker: CatalogObjectTracker,
@@ -35,7 +38,7 @@ pub struct CatalogManager {
     pub(super) table_pins: Arc<TablePins>,
     /// When the session last changed each table that it changed: it reads what it wrote.
     pub(super) changed_tables: Mutex<TableChanges>,
-    pub(super) cached_tables: Mutex<cached::CachedTables>,
+    pub(super) cached: Mutex<cached::Cached>,
 }
 
 pub(super) struct CatalogManagerState {
@@ -80,11 +83,12 @@ impl CatalogManager {
         Ok(CatalogManager {
             state: Arc::new(Mutex::new(state)),
             temporary_views: Default::default(),
+            session_variables: Default::default(),
             global_temporary_views: options.global_temporary_views,
             tracker: Default::default(),
             table_pins: Arc::default(),
             changed_tables: Mutex::default(),
-            cached_tables: Mutex::default(),
+            cached: Mutex::default(),
         })
     }
 
@@ -93,6 +97,11 @@ impl CatalogManager {
     pub fn with_table_pins(mut self, table_pins: Arc<TablePins>) -> Self {
         self.table_pins = table_pins;
         self
+    }
+
+    /// The variables that the session declared.
+    pub fn session_variables(&self) -> &Arc<SessionVariables> {
+        &self.session_variables
     }
 
     pub(super) fn state(&self) -> CatalogResult<MutexGuard<'_, CatalogManagerState>> {
@@ -152,6 +161,14 @@ impl CatalogManager {
         Ok((state.get_catalog(&catalog)?, database, table))
     }
 
+    /// The catalog of `object`.
+    pub fn catalog_of<T: AsRef<str>>(
+        &self,
+        object: &[T],
+    ) -> CatalogResult<Arc<dyn CatalogProvider>> {
+        Ok(self.resolve_object(object)?.0)
+    }
+
     pub fn resolve_fully_qualified_object_name<T: AsRef<str>>(
         &self,
         object: &[T],
@@ -172,23 +189,17 @@ impl CatalogManager {
         self.tracker.get_tracked_function(id)
     }
 
-    pub fn track_logical_plan(
-        &self,
-        plan: Arc<LogicalPlan>,
-    ) -> CatalogResult<CatalogLogicalPlanId> {
-        self.tracker.track_logical_plan(plan)
+    pub fn track_view_plan(&self, plan: ViewPlan) -> CatalogResult<CatalogViewPlanId> {
+        self.tracker.track_view_plan(plan)
     }
 
-    pub fn get_tracked_logical_plan(
-        &self,
-        id: CatalogLogicalPlanId,
-    ) -> CatalogResult<Arc<LogicalPlan>> {
-        self.tracker.get_tracked_logical_plan(id)
+    pub fn get_tracked_view_plan(&self, id: CatalogViewPlanId) -> CatalogResult<ViewPlan> {
+        self.tracker.get_tracked_view_plan(id)
     }
 
-    /// See [`CatalogObjectTracker::tracked_logical_plans`].
-    pub fn tracked_logical_plans(&self) -> CatalogResult<usize> {
-        self.tracker.tracked_logical_plans()
+    /// See [`CatalogObjectTracker::tracked_view_plans`].
+    pub fn tracked_view_plans(&self) -> CatalogResult<usize> {
+        self.tracker.tracked_view_plans()
     }
 }
 

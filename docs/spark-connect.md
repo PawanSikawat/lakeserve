@@ -101,7 +101,7 @@ supported.
 
 | Item | Status | Notes |
 |---|---|---|
-| SQL command (`spark.sql`) | Stable | Any supported statement, with named and positional parameters. A query returns a relation for the client to run. Other statements run at once. |
+| SQL command (`spark.sql`) | Stable | Any supported statement, with named and positional parameters. A query returns a relation for the client to run. Other statements run at once, and return an empty DataFrame if they only have an effect. |
 | Write operation (`df.write`) | Stable | `save`, `saveAsTable` and `insertInto`, with the save modes append, overwrite, error if exists and ignore. Schema evolution is rejected. |
 | Write operation v2 (`df.writeTo`) | Stable | Create, replace, create or replace, append, overwrite by condition and overwrite partitions. Schema evolution is rejected. |
 | Merge into table (`df.mergeInto`) | Stable | |
@@ -135,8 +135,8 @@ only in the DataFrame API and have no tests.
 | Filter (`filter`, `where`) | Stable | |
 | Join (inner, outer, semi, anti, cross; `on` or `using`) | Stable | |
 | Lateral join (`lateralJoin`) | Stable | |
-| As-of join (`join_asof`) | Not implemented | Always rejected. |
-| Nearest-by join | Not implemented | Always rejected. |
+| As-of join (`DataFrame._joinAsOf`, which `merge_asof` of pandas on Spark uses) | Stable | Inner and left outer, in each direction, with a tolerance and other conditions. |
+| Nearest-by join (`df.nearestByJoin`) | Stable | `approx` is as exact as `exact`. Every pair of rows is compared, so that the time grows with the product of both sides. |
 | Set operation (`union`, `unionByName`, `intersect`, `exceptAll` and their variants) | Stable | |
 | Sort (`orderBy`, `sort`, `sortWithinPartitions`) | Stable | |
 | Limit (`limit`) | Stable | |
@@ -144,7 +144,7 @@ only in the DataFrame API and have no tests.
 | Tail (`tail`) | Experimental | |
 | Aggregate (`groupBy`, `rollup`, `cube`, `groupingSets`, `pivot`) | Stable | |
 | Unpivot (`unpivot`, `melt`) | Stable | |
-| Transpose (`transpose`) | Not implemented | Always rejected. |
+| Transpose (`transpose`) | Experimental | |
 | SQL (`spark.sql` query) | Stable | |
 | With relations (`spark.sql` with DataFrame arguments) | Experimental | |
 | Local relation (`createDataFrame`) | Stable | Data travels inline in the plan, within the 128 MiB message limit. |
@@ -165,14 +165,13 @@ only in the DataFrame API and have no tests.
 | Show string (`show`) | Experimental | |
 | HTML string (notebook display) | Experimental | |
 | Unresolved table-valued function (`spark.tvf`) | Experimental | |
-| Parse (`spark.read.csv` or `json` of a DataFrame of strings) | Not implemented | Always rejected. |
-| Collect metrics (`observe`) | Not implemented | Always rejected. |
+| Parse (`spark.read.csv` or `json` of a DataFrame of strings) | Experimental | With the options of the [file readers](sql-data-sources.md). `xml` is rejected. |
+| Collect metrics (`observe`) | Stable | The metrics are computed while the rows of the query flow through, in the same run, and come with the end of its result. Under a `limit` they cover the rows read until it was reached. Streaming queries are not observed. |
 | With watermark (`withWatermark`) | Not implemented | Accepted and ignored: queries are batch queries. |
 | Cached remote relation (reading a checkpoint) | Experimental | |
 | Relation changes | Not implemented | Always rejected. |
 | NA functions (`na.fill`, `na.drop`, `na.replace`) | Experimental | |
-| Statistics: `summary`, `describe`, `crosstab`, `cov`, `corr`, `sampleBy` | Experimental | |
-| Statistics: `approxQuantile`, `freqItems` | Not implemented | Always rejected. |
+| Statistics: `summary`, `describe`, `crosstab`, `cov`, `corr`, `sampleBy`, `approxQuantile`, `freqItems` | Experimental | |
 | Map partitions (`mapInPandas`, `mapInArrow`) | Work in progress | Rejected: runs client code. |
 | Group map (`applyInPandas`, `applyInArrow`) | Work in progress | Rejected: runs client code. |
 | Co-group map (cogrouped `applyInPandas`) | Work in progress | Rejected: runs client code. |
@@ -194,10 +193,12 @@ only in the DataFrame API and have no tests.
 | `listFunctions`, `getFunction`, `functionExists` | Stable | |
 | `createTable`, `createExternalTable` | Stable | |
 | `dropTempView`, `dropGlobalTempView` | Stable | |
+| `dropTable`, `dropView`, `createDatabase`, `dropDatabase`, `truncateTable`, `analyzeTable` | Stable | As the SQL statements. |
+| `getTableProperties`, `getCreateTableString` | Stable | The latter without `asSerde`. |
 | `refreshTable` | Stable | Drops what the server holds of the table's metadata. |
-| `dropTable`, `dropView`, `createDatabase`, `dropDatabase`, `truncateTable` | Not implemented | Always rejected; use the SQL statements. |
-| `listPartitions`, `getTableProperties`, `getCreateTableString`, `analyzeTable`, `recoverPartitions`, `refreshByPath` | Not implemented | Always rejected. |
-| `cacheTable`, `uncacheTable`, `isCached`, `clearCache` | Not implemented | Always rejected. |
+| `refreshByPath` | Stable | Queries of files at the path see new ones at once. |
+| `listPartitions`, `recoverPartitions` | Stable | As `SHOW PARTITIONS` and `MSCK REPAIR TABLE`. |
+| `cacheTable`, `uncacheTable`, `isCached`, `clearCache` | Stable | Without an effect on reads: the server decides what it holds in memory. `isCached` tells what the session asked for. |
 
 ## AnalyzePlan requests
 
@@ -212,8 +213,8 @@ only in the DataFrame API and have no tests.
 | Spark version (`spark.version`) | Stable | Always `4.2.0`. |
 | DDL parse | Stable | Parses schema strings such as those `createDataFrame` takes. |
 | JSON to DDL | Experimental | |
-| Same semantics (`df.sameSemantics`) | Not implemented | Always rejected. |
-| Semantic hash (`df.semanticHash`) | Not implemented | Always rejected. |
-| Persist (`df.cache`, `df.persist`) | Not implemented | Succeeds without caching. The server logs a warning. |
-| Unpersist (`df.unpersist`) | Not implemented | Succeeds and does nothing. |
-| Get storage level (`df.storageLevel`) | Not implemented | Always reports memory and off-heap storage. |
+| Same semantics (`df.sameSemantics`) | Stable | Whether the plans of both return the same rows, after optimization. It may say so of plans that Spark tells apart. |
+| Semantic hash (`df.semanticHash`) | Stable | Changes with the files of the tables that a query reads. |
+| Persist (`df.cache`, `df.persist`) | Stable | Without an effect on reads, as [`CACHE TABLE`](sql-reference.md): the server decides what it holds in memory. `df.storageLevel` and `df.is_cached` tell what the session asked for. |
+| Unpersist (`df.unpersist`) | Stable | Also `UNCACHE TABLE` and `CLEAR CACHE`. |
+| Get storage level (`df.storageLevel`) | Stable | The level that the session asked for. |

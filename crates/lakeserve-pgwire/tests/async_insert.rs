@@ -886,6 +886,42 @@ fn inserts_from_every_client_land_in_one_commit() {
     });
 }
 
+/// A server without a configured catalog gives each session one of its own, in memory. The
+/// buffer's session has none of its tables.
+#[test]
+fn tables_of_one_session_do_not_use_the_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(AppConfig::load(None).unwrap());
+    let location = dir.path().join("t").display().to_string();
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE t (id BIGINT) USING iceberg LOCATION '{location}'"
+                ))
+                .await
+                .unwrap();
+            for insert in [
+                "INSERT INTO t VALUES (1), (2)",
+                "INSERT INTO t VALUES (3), (4)",
+            ] {
+                assert_eq!(affected(&client, insert).await.unwrap(), 2);
+            }
+            assert_eq!(value(&client, "SELECT sum(id) FROM t").await, "10");
+
+            let session = uuid::Uuid::new_v4().to_string();
+            let other = dir.path().join("u").display().to_string();
+            for sql in [
+                &format!("CREATE TABLE u (id BIGINT) USING iceberg LOCATION '{other}'"),
+                "INSERT INTO u VALUES (1)",
+            ] {
+                spark_sql(at.spark, &session, sql).await.unwrap();
+            }
+        })
+    });
+}
+
 #[test]
 fn a_session_reads_its_insert_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -2270,7 +2306,7 @@ fn unequal_writers_of_the_first_snapshot_keep_frequency_statistics() {
 }
 
 #[test]
-fn enabling_write_audit_publish_after_the_last_writer_blocks_publication() {
+fn waiting_rows_are_published_in_a_table_that_starts_write_audit_publish() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::ZERO, 16 << 20);
     let path = dir.path().to_path_buf();
@@ -2305,14 +2341,12 @@ fn enabling_write_audit_publish_after_the_last_writer_blocks_publication() {
             inserts.close().await;
             for request in waiting {
                 let (status, response) = request.await.unwrap();
-                assert!(status >= 400, "{response}");
-                assert!(
-                    response.to_string().contains("write.wap.enabled"),
-                    "{response}"
-                );
+                assert_eq!(status, 200, "{response}");
             }
-            assert!(snapshots(&path, "events").is_empty());
-            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+            // Only the sessions that set `spark.wap.*` stage their rows, and inserts have none.
+            assert_eq!(snapshots(&path, "events").len(), 1);
+            let count = "SELECT count(*) FROM events";
+            assert_eq!(value(&client, count).await, "2");
             assert_eq!(inserts.stats().buffered_bytes, 0);
         })
     });

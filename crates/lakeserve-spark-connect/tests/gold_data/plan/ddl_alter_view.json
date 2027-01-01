@@ -4,7 +4,7 @@
       "input": "ALTER VIEW a.b.c ADD IF NOT EXISTS PARTITION\n(dt='2008-08-08', country='us') PARTITION\n(dt='2009-09-09', country='uk')",
       "exception": "\n[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: ALTER VIEW ... ADD PARTITION is not valid. SQLSTATE: 42601\n== SQL (line 1, position 1) ==\nALTER VIEW a.b.c ADD IF NOT EXISTS PARTITION\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n(dt='2008-08-08', country='us') PARTITION\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n(dt='2009-09-09', country='uk')\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "invalid argument: found ADD at 17:20 expected '.', 'RENAME', 'SET', 'UNSET', 'AS', or query"
+        "failure": "parse error: found ADD at 17:20 expected '.', 'RENAME', 'SET', 'UNSET', 'AS', or query"
       }
     },
     {
@@ -19,7 +19,32 @@
                 "c"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "query": {
+                  "definition": "SELECT 1",
+                  "input": {
+                    "project": {
+                      "input": {
+                        "empty": {
+                          "produceOneRow": true
+                        },
+                        "planId": null
+                      },
+                      "expressions": [
+                        {
+                          "literal": {
+                            "int32": {
+                              "value": 1
+                            }
+                          }
+                        }
+                      ],
+                      "pipe": null
+                    },
+                    "planId": null
+                  }
+                }
+              }
             },
             "planId": null
           }
@@ -38,7 +63,15 @@
                 "c"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "rename": {
+                  "name": [
+                    "x",
+                    "y",
+                    "z"
+                  ]
+                }
+              }
             },
             "planId": null
           }
@@ -55,7 +88,20 @@
                 "table_name"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "setProperties": {
+                  "properties": [
+                    [
+                      "test",
+                      "test"
+                    ],
+                    [
+                      "comment",
+                      "new_comment"
+                    ]
+                  ]
+                }
+              }
             },
             "planId": null
           }
@@ -72,7 +118,14 @@
                 "table_name"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "unsetProperties": {
+                  "keys": [
+                    "comment",
+                    "test"
+                  ]
+                }
+              }
             },
             "planId": null
           }
@@ -89,7 +142,14 @@
                 "table_name"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "unsetProperties": {
+                  "keys": [
+                    "comment",
+                    "test"
+                  ]
+                }
+              }
             },
             "planId": null
           }

@@ -18,7 +18,7 @@ use object_store::path::Path as ObjectPath;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{ActionCommit, Transaction};
+use super::{ActionCommit, CommitBranch, Transaction};
 use crate::datasource::scan::snapshot_files::{
     cached_manifest_list, load_snapshot_files_in_background,
 };
@@ -27,9 +27,9 @@ use crate::operation_metrics::IcebergOperation;
 use crate::spec::manifest::ManifestEntry;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::{
-    DataFile, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestFile, ManifestStatus,
-    Operation, PartitionSpec, Schema, SnapshotBuilder, SnapshotReference, SnapshotRetention,
-    TableRequirement, TableUpdate,
+    DataFile, FormatVersion, ManifestContentType, ManifestFile, ManifestStatus, Operation,
+    PartitionSpec, Schema, Snapshot, SnapshotBuilder, SnapshotReference, SnapshotRetention,
+    TableUpdate,
 };
 use crate::utils::join_table_uri;
 
@@ -187,6 +187,8 @@ pub enum SnapshotUpdateKind {
     /// `rewrite_data_files`: replaces data files with files of the same rows, which keep the
     /// data sequence number of the snapshot the rewrite read.
     RewriteDataFiles,
+    /// `rewrite_manifests`: the same files, listed in other manifests.
+    RewriteManifests,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +231,7 @@ impl SnapshotUpdateKind {
     ) -> Operation {
         match self {
             Self::Truncate => Operation::Delete,
-            Self::RewriteDataFiles => Operation::Replace,
+            Self::RewriteDataFiles | Self::RewriteManifests => Operation::Replace,
             Self::FastAppend => Operation::Append,
             Self::FullOverwrite => Operation::Overwrite,
             Self::RowDelta if changes.adds_data_files() && !changes.adds_delete_files() => {
@@ -286,19 +288,20 @@ pub struct SnapshotProducer<'a> {
     pub manifest_metadata: Option<crate::spec::manifest::ManifestMetadata>,
     pub partition_specs: Vec<PartitionSpec>,
     pub write_path_mode: crate::utils::WritePathMode,
-    /// If true, create a snapshot with no parent (for bootstrap scenarios)
-    pub is_bootstrap: bool,
     pub row_lineage_start_row_id: Option<i64>,
     pub dynamic_partition_overwrite: bool,
     /// The data sequence number of the added data files, if not the new snapshot's: that of
     /// the snapshot a rewrite read, so that deletes committed since still apply to its rows.
     added_data_sequence_number: Option<i64>,
     manifest_merge: super::manifest_merge::ManifestMergeConfig,
+    /// The manifests to rewrite, rather than to merge.
+    manifest_rewrite: Option<super::manifest_rewrite::ManifestRewrite>,
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
     /// The sketches of the snapshot's columns, for its statistics file.
     statistics: Option<super::statistics_file::SnapshotSketches>,
-    /// The table's `main` reference before the commit, whose retention the commit keeps.
-    base_main_reference: Option<SnapshotReference>,
+    branch: CommitBranch,
+    /// The branch's reference before the commit, whose retention the commit keeps.
+    base_reference: Option<SnapshotReference>,
 }
 
 /// One attempt's snapshot: the catalog updates that add it and the objects it references.
@@ -308,6 +311,8 @@ pub(crate) struct PreparedSnapshotCommit {
     manifests: HashSet<String>,
     /// The snapshot's statistics file, if it has one.
     statistics_file: Option<String>,
+    /// How many manifests were rewritten, if that is what the commit does.
+    rewritten: Option<super::manifest_rewrite::RewrittenManifests>,
     /// What a scan of the snapshot reads its files with.
     table_uri: String,
     store_ctx: StoreContext,
@@ -317,6 +322,12 @@ pub(crate) struct PreparedSnapshotCommit {
 impl PreparedSnapshotCommit {
     pub(crate) fn action_commit(&self) -> &ActionCommit {
         &self.action_commit
+    }
+
+    pub(crate) fn rewritten_manifests(
+        &self,
+    ) -> Option<super::manifest_rewrite::RewrittenManifests> {
+        self.rewritten
     }
 
     #[cfg(test)]
@@ -428,22 +439,28 @@ impl<'a> SnapshotProducer<'a> {
             manifest_metadata,
             partition_specs: Vec::new(),
             write_path_mode: crate::utils::WritePathMode::Absolute,
-            is_bootstrap: false,
             row_lineage_start_row_id: None,
             dynamic_partition_overwrite: false,
             added_data_sequence_number: None,
             manifest_merge: Default::default(),
+            manifest_rewrite: None,
             action_summary_properties: Default::default(),
             statistics: None,
-            base_main_reference: None,
+            branch: CommitBranch::default(),
+            base_reference: None,
         }
     }
 
-    /// Sets the table's `main` reference before the commit. As in Iceberg, moving `main` to the
-    /// new snapshot keeps the branch's retention settings, which other engines'
-    /// `expire_snapshots` read; without it the branch gets none.
-    pub fn with_base_main_reference(mut self, reference: Option<&SnapshotReference>) -> Self {
-        self.base_main_reference = reference.cloned();
+    /// Commits to `branch`, which `reference` is before the commit. As in Iceberg, moving a branch
+    /// to the new snapshot keeps the branch's retention settings, which other engines'
+    /// `expire_snapshots` read; without a reference the branch gets none.
+    pub fn with_branch(
+        mut self,
+        branch: CommitBranch,
+        reference: Option<&SnapshotReference>,
+    ) -> Self {
+        self.branch = branch;
+        self.base_reference = reference.cloned();
         self
     }
 
@@ -455,6 +472,15 @@ impl<'a> SnapshotProducer<'a> {
         self.manifest_merge =
             super::manifest_merge::ManifestMergeConfig::from_properties(properties)?;
         Ok(self)
+    }
+
+    /// Rewrites manifests of the parent, whose files the snapshot then lists in others.
+    pub(crate) fn with_manifest_rewrite(
+        mut self,
+        rewrite: super::manifest_rewrite::ManifestRewrite,
+    ) -> Self {
+        self.manifest_rewrite = Some(rewrite);
+        self
     }
 
     /// Writes a statistics file of the snapshot's columns with the snapshot.
@@ -476,13 +502,6 @@ impl<'a> SnapshotProducer<'a> {
 
     pub fn with_write_path_mode(mut self, mode: crate::utils::WritePathMode) -> Self {
         self.write_path_mode = mode;
-        self
-    }
-
-    /// Enable bootstrap mode: create a snapshot with no parent.
-    /// This is used when creating the first snapshot for a table.
-    pub fn with_bootstrap(mut self, is_bootstrap: bool) -> Self {
-        self.is_bootstrap = is_bootstrap;
         self
     }
 
@@ -597,10 +616,10 @@ impl<'a> SnapshotProducer<'a> {
         update_kind: SnapshotUpdateKind,
         statement: &mut super::CommitStatement,
     ) -> Result<PreparedSnapshotCommit, String> {
-        if let Some(reference) = &self.base_main_reference
+        if let Some(reference) = &self.base_reference
             && !reference.is_branch()
         {
-            return Err(format!("Ref {MAIN_BRANCH} is a tag, not a branch"));
+            return Err(format!("Ref {} is a tag, not a branch", self.branch.name()));
         }
         let removed_data_file_paths = self
             .removed_data_file_paths
@@ -653,7 +672,11 @@ impl<'a> SnapshotProducer<'a> {
         let metadata = match self.manifest_metadata.clone() {
             Some(meta) => meta,
             _ => {
-                let schema_id = self.tx.snapshot().schema_id().unwrap_or_default();
+                let schema_id = self
+                    .tx
+                    .parent()
+                    .and_then(Snapshot::schema_id)
+                    .unwrap_or_default();
                 let schema = Schema::builder()
                     .with_schema_id(schema_id)
                     .with_fields(vec![])
@@ -674,9 +697,11 @@ impl<'a> SnapshotProducer<'a> {
 
         let snapshot_id = statement.snapshot_id();
         let sequence_number = self.tx.next_sequence_number(format_version)?;
-        let parent_snapshot = self.tx.snapshot();
+        let parent_snapshot = self.tx.parent();
         let mut parent_manifests = Vec::new();
-        if !self.is_bootstrap && !parent_snapshot.manifest_list().is_empty() {
+        if let Some(parent_snapshot) =
+            parent_snapshot.filter(|parent| !parent.manifest_list().is_empty())
+        {
             let cached = match (statement.metadata_cache(), Url::parse(self.tx.table_uri())) {
                 (Some(cache), Ok(table_url)) => {
                     cached_manifest_list(cache, &table_url, parent_snapshot.manifest_list()).await
@@ -770,27 +795,50 @@ impl<'a> SnapshotProducer<'a> {
         }
 
         let merge_config = self.manifest_merge;
-        data_manifests.retain(|manifest| super::manifests::should_keep(manifest, snapshot_id));
-        delete_manifests.retain(|manifest| super::manifests::should_keep(manifest, snapshot_id));
-        let mut manifests = self
-            .merge_manifests(
-                &store_ctx,
-                statement,
-                data_manifests,
-                &merge_config,
-                sequence_number,
-            )
-            .await?;
-        manifests.extend(
-            self.merge_manifests(
-                &store_ctx,
-                statement,
-                delete_manifests,
-                &merge_config,
-                sequence_number,
-            )
-            .await?,
-        );
+        let mut rewritten = None;
+        let mut manifests = match &self.manifest_rewrite {
+            Some(rewrite) => {
+                data_manifests.extend(delete_manifests);
+                let (manifests, counts) = self
+                    .rewrite_manifests(
+                        &store_ctx,
+                        statement,
+                        data_manifests,
+                        rewrite,
+                        &merge_config,
+                        sequence_number,
+                    )
+                    .await?;
+                rewritten = Some(counts);
+                manifests
+            }
+            None => {
+                let kept =
+                    |manifest: &ManifestFile| super::manifests::should_keep(manifest, snapshot_id);
+                data_manifests.retain(kept);
+                delete_manifests.retain(kept);
+                let mut manifests = self
+                    .merge_manifests(
+                        &store_ctx,
+                        statement,
+                        data_manifests,
+                        &merge_config,
+                        sequence_number,
+                    )
+                    .await?;
+                manifests.extend(
+                    self.merge_manifests(
+                        &store_ctx,
+                        statement,
+                        delete_manifests,
+                        &merge_config,
+                        sequence_number,
+                    )
+                    .await?,
+                );
+                manifests
+            }
+        };
 
         // Data manifests without a first row id reserve ids for every row they list, as
         // Iceberg's manifest list writer does.
@@ -809,17 +857,20 @@ impl<'a> SnapshotProducer<'a> {
             }
         }
 
-        let previous_summary = (!self.is_bootstrap).then(|| parent_snapshot.summary());
+        let previous_summary = parent_snapshot.map(Snapshot::summary);
         let mut summary = metrics.summary(operation, previous_summary);
         if self.dynamic_partition_overwrite {
             summary = summary.with_property("replace-partitions", "true");
+        }
+        if let Some(counts) = rewritten {
+            summary = counts.add_to(summary);
         }
 
         let mut list_writer = ManifestListWriter::new();
         for manifest in &manifests {
             list_writer.append(manifest.clone());
         }
-        let parent_snapshot_id = (!self.is_bootstrap).then_some(parent_snapshot.snapshot_id());
+        let parent_snapshot_id = parent_snapshot.map(Snapshot::snapshot_id);
         let list_bytes = list_writer.to_bytes_with_context(ManifestListWriteContext {
             version: format_version,
             snapshot_id,
@@ -890,9 +941,19 @@ impl<'a> SnapshotProducer<'a> {
         let schema_id = if let Some(meta) = &self.manifest_metadata {
             meta.schema_id
         } else {
-            parent_snapshot.schema_id().unwrap_or_default()
+            parent_snapshot
+                .and_then(Snapshot::schema_id)
+                .unwrap_or_default()
         };
         for (key, value) in self.action_summary_properties.iter() {
+            summary = summary.with_property(key, value);
+        }
+        for (key, value) in self.branch.summary() {
+            if key == "operation" || summary.additional_properties.contains_key(key) {
+                return Err(format!(
+                    "Cannot set the snapshot property {key}, which Iceberg sets itself"
+                ));
+            }
             summary = summary.with_property(key, value);
         }
         let mut snapshot_builder = SnapshotBuilder::new()
@@ -911,7 +972,7 @@ impl<'a> SnapshotProducer<'a> {
                 .with_added_rows(snapshot_added_rows);
         }
         let new_snapshot = snapshot_builder.build()?;
-        let retention = match &self.base_main_reference {
+        let retention = match &self.base_reference {
             Some(reference) => reference.retention.clone(),
             None => SnapshotRetention::Branch {
                 min_snapshots_to_keep: None,
@@ -919,27 +980,27 @@ impl<'a> SnapshotProducer<'a> {
                 max_ref_age_ms: None,
             },
         };
-        let mut updates = vec![
-            TableUpdate::AddSnapshot {
-                snapshot: new_snapshot.clone(),
-            },
-            TableUpdate::SetSnapshotRef {
-                ref_name: MAIN_BRANCH.to_string(),
+        let mut updates = vec![TableUpdate::AddSnapshot {
+            snapshot: new_snapshot.clone(),
+        }];
+        if self.branch.staged_as().is_none() {
+            updates.push(TableUpdate::SetSnapshotRef {
+                ref_name: self.branch.name().to_string(),
                 reference: SnapshotReference {
                     snapshot_id,
                     retention,
                 },
-            },
-        ];
+            });
+        }
         updates.extend(statistics_update);
-        let requirements = vec![TableRequirement::RefSnapshotIdMatch {
-            r#ref: MAIN_BRANCH.to_string(),
-            snapshot_id: parent_snapshot_id,
-        }];
+        let requirements = self
+            .branch
+            .requirements(self.base_reference.as_ref(), parent_snapshot_id);
         Ok(PreparedSnapshotCommit {
             action_commit: ActionCommit::new(updates, requirements),
             manifest_list,
             statistics_file,
+            rewritten,
             manifests: manifests
                 .into_iter()
                 .map(|manifest| manifest.manifest_path)

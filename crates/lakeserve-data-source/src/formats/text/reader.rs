@@ -5,18 +5,24 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Array, RecordBatch, RecordBatchOptions, RecordBatchReader, StringArray,
 };
+use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{Fields, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
+use memchr::memmem::Finder;
 
-const AVERAGE_LINE_SIZE: usize = 128;
+use crate::formats::csv::repaired_utf8;
 
-const MIN_CAPACITY: usize = 1024;
+const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
 #[derive(Debug, Clone, Default)]
 pub struct Format {
     whole_text: bool,
-    // defaults to CRLF
-    line_sep: Option<u8>,
+    /// What ends a line, or `None` for any of Java's line ends
+    line_sep: Option<Arc<[u8]>>,
+    /// Whether invalid UTF-8 is an error, rather than replaced with U+FFFD
+    strict: bool,
+    /// Whether the text may start with a byte order mark that is not part of it
+    marked: bool,
 }
 
 impl Format {
@@ -25,8 +31,19 @@ impl Format {
         self
     }
 
-    pub fn with_line_sep(mut self, line_sep: u8) -> Self {
-        self.line_sep = Some(line_sep);
+    pub fn with_line_sep(mut self, line_sep: Option<Arc<[u8]>>) -> Self {
+        self.line_sep = line_sep;
+        self
+    }
+
+    pub fn with_marked(mut self, marked: bool) -> Self {
+        self.marked = marked;
+        self
+    }
+
+    /// Sets whether invalid UTF-8 is replaced with U+FFFD, rather than an error.
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
         self
     }
 }
@@ -149,13 +166,13 @@ impl Decoder {
     ///
     /// Returns `Ok(None)` if no buffered data
     pub fn flush(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
-        if self.record_decoder.is_empty() && self.record_decoder.partial_line.is_empty() {
+        if self.record_decoder.is_empty() && !self.record_decoder.is_partial() {
             return Ok(None);
         }
 
         let rows = self.record_decoder.flush()?;
-        let batch = parse(&rows, self.schema.clone(), self.projection.as_ref())?;
         self.line_number += rows.len();
+        let batch = parse(rows, self.schema.clone(), self.projection.as_ref())?;
         Ok(Some(batch))
     }
 
@@ -166,7 +183,7 @@ impl Decoder {
 }
 
 fn parse(
-    rows: &StringRecords<'_>,
+    rows: StringArray,
     schema: SchemaRef,
     projection: Option<&Vec<usize>>,
 ) -> Result<RecordBatch, ArrowError> {
@@ -194,9 +211,9 @@ fn parse(
         ))
     };
 
+    let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
     let arrays: Vec<Arc<dyn Array>> = if projection == vec![0] {
-        let array = StringArray::from_iter_values(rows.iter());
-        vec![Arc::new(array)]
+        vec![Arc::new(rows)]
     } else if projection.is_empty() {
         vec![]
     } else {
@@ -204,11 +221,7 @@ fn parse(
             "Invalid projection {projection:?} for Text file with single column"
         )));
     };
-    RecordBatch::try_new_with_options(
-        projected_schema,
-        arrays,
-        &RecordBatchOptions::new().with_row_count(Some(rows.len())),
-    )
+    RecordBatch::try_new_with_options(projected_schema, arrays, &options)
 }
 
 #[derive(Debug)]
@@ -269,7 +282,7 @@ impl ReaderBuilder {
     }
 
     pub fn build_decoder(self) -> Decoder {
-        let record_decoder = RecordDecoder::new(self.format.line_sep, self.format.whole_text);
+        let record_decoder = RecordDecoder::new(&self.format);
         let (start, end) = match self.bounds {
             Some((start, end)) => (start, end),
             None => (0, usize::MAX),
@@ -286,48 +299,96 @@ impl ReaderBuilder {
     }
 }
 
+/// What ends a line.
+#[derive(Debug)]
+enum LineEnd {
+    /// Any of `\n`, `\r` and `\r\n`.
+    Any {
+        /// Whether the input so far ended with the `\r` of a line, whose `\n` may come next.
+        after_return: bool,
+    },
+    Byte(u8),
+    Bytes(Box<Finder<'static>>),
+}
+
+impl LineEnd {
+    fn new(separator: Option<&[u8]>) -> Self {
+        match separator {
+            None | Some([]) => Self::Any {
+                after_return: false,
+            },
+            Some([byte]) => Self::Byte(*byte),
+            Some(bytes) => Self::Bytes(Box::new(Finder::new(bytes).into_owned())),
+        }
+    }
+
+    /// The first end of a line in `input`, as where the line ends and the next one starts.
+    fn find(&mut self, input: &[u8]) -> Option<(usize, usize)> {
+        match self {
+            Self::Any { after_return } => {
+                let end = memchr::memchr2(b'\n', b'\r', input)?;
+                *after_return = &input[end..] == b"\r";
+                let length = if input[end..].starts_with(b"\r\n") {
+                    2
+                } else {
+                    1
+                };
+                Some((end, end + length))
+            }
+            Self::Byte(byte) => memchr::memchr(*byte, input).map(|end| (end, end + 1)),
+            Self::Bytes(finder) => {
+                let end = finder.find(input)?;
+                Some((end, end + finder.needle().len()))
+            }
+        }
+    }
+
+    /// How much of a line end is at the end of `line`, if the rest of it starts `input`.
+    fn divided(&self, line: &[u8], input: &[u8]) -> Option<(usize, usize)> {
+        let Self::Bytes(finder) = self else {
+            return None;
+        };
+        let end = finder.needle();
+        (1..end.len())
+            .rev()
+            .find(|middle| line.ends_with(&end[..*middle]) && input.starts_with(&end[*middle..]))
+            .map(|middle| (middle, end.len() - middle))
+    }
+}
+
 #[derive(Debug)]
 pub struct RecordDecoder {
-    /// Line separator (None means use CRLF)
-    line_sep: Option<u8>,
+    line_end: LineEnd,
 
     /// Whether we're in whole text mode (read entire file as one record)
     whole_text: bool,
 
+    /// Whether invalid UTF-8 is an error, rather than replaced with U+FFFD
+    strict: bool,
+
+    /// Whether the first record is still to come, and may start with a byte order mark
+    marked: bool,
+
     /// The current line number
     line_number: usize,
 
-    /// Offsets delimiting field start positions
-    offsets: Vec<usize>,
+    /// Where the lines start in `data`, and where the last one ends
+    offsets: Vec<i32>,
 
-    /// The current offset is tracked independently of Vec to avoid re-zeroing memory
-    offsets_len: usize,
-
-    /// The number of rows buffered
-    num_rows: usize,
-
-    /// Decoded line data
+    /// The lines without their ends, and then the start of a line whose end is still to come
     data: Vec<u8>,
-
-    /// Offsets into data are tracked independently of Vec to avoid re-zeroing memory
-    data_len: usize,
-
-    /// Partial line buffer for incomplete lines at buffer boundaries
-    partial_line: Vec<u8>,
 }
 
 impl RecordDecoder {
-    pub fn new(line_sep: Option<u8>, whole_text: bool) -> Self {
+    pub fn new(format: &Format) -> Self {
         Self {
-            line_sep,
-            whole_text,
+            line_end: LineEnd::new(format.line_sep.as_deref()),
+            whole_text: format.whole_text,
+            strict: format.strict,
+            marked: format.marked,
             line_number: 1,
-            offsets: vec![0], // First offset is always 0
-            offsets_len: 1,   // The first offset is always 0
-            num_rows: 0,
+            offsets: vec![0],
             data: vec![],
-            data_len: 0,
-            partial_line: vec![],
         }
     }
 
@@ -338,243 +399,130 @@ impl RecordDecoder {
         if to_read == 0 {
             return Ok((0, 0));
         }
-
-        self.offsets.resize(self.offsets_len + to_read, 0);
-        let mut input_offset = 0;
-        let mut read = 0;
-
         if self.whole_text {
-            if !input.is_empty() {
-                let capacity = self.data_len + input.len();
-                self.data.resize(capacity, 0);
-                self.data[self.data_len..self.data_len + input.len()].copy_from_slice(input);
-                self.data_len += input.len();
+            let is_first = self.is_empty();
+            self.data.extend_from_slice(input);
+            if self.data.is_empty() {
+                return Ok((0, 0));
             }
-
-            if self.num_rows == 0 && self.data_len > 0 {
-                self.num_rows = 1;
-                self.offsets[1] = self.data_len;
-                self.offsets_len = 2;
-                read = 1;
-            } else if self.num_rows == 1 {
-                self.offsets[1] = self.data_len;
-            }
-
-            return Ok((read.min(to_read), input.len()));
+            self.offsets.truncate(1);
+            self.end_record()?;
+            return Ok((usize::from(is_first), input.len()));
         }
 
-        let estimated_size = to_read * AVERAGE_LINE_SIZE;
-        let capacity = (self.data_len + estimated_size).max(MIN_CAPACITY);
-        self.data.resize(capacity, 0);
+        let (mut read, mut position) = (0, 0);
+        if let LineEnd::Any { after_return } = &mut self.line_end
+            && !input.is_empty()
+            && std::mem::take(after_return)
+            && input.starts_with(b"\n")
+        {
+            position = 1;
+        }
+        if let Some((before, after)) = self.line_end.divided(&self.data[self.end()..], input) {
+            self.data.truncate(self.data.len() - before);
+            self.end_record()?;
+            self.line_number += 1;
+            read = 1;
+            position = after;
+        }
+        while read < to_read && position < input.len() {
+            let rest = &input[position..];
+            let Some((end, next)) = self.line_end.find(rest) else {
+                self.data.extend_from_slice(rest);
+                position = input.len();
+                break;
+            };
+            self.data.extend_from_slice(&rest[..end]);
+            self.end_record()?;
+            self.line_number += 1;
+            read += 1;
+            position += next;
+        }
+        Ok((read, position))
+    }
 
-        let is_line_end = |bytes: &[u8], pos: usize| -> (bool, usize) {
-            if let Some(sep) = self.line_sep {
-                if bytes[pos] == sep {
-                    (true, 1)
-                } else {
-                    (false, 0)
-                }
-            } else if bytes[pos] == b'\r' {
-                if pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
-                    (true, 2)
-                } else {
-                    (true, 1)
-                }
-            } else if bytes[pos] == b'\n' {
-                (true, 1)
-            } else {
-                (false, 0)
-            }
-        };
-
-        if !self.partial_line.is_empty() && input_offset < input.len() {
-            let mut found_end = false;
-            let mut end_pos = 0;
-            let mut skip_bytes = 0;
-
-            for i in 0..input.len() {
-                let (is_end, skip) = is_line_end(input, i);
-                if is_end {
-                    found_end = true;
-                    end_pos = i;
-                    skip_bytes = skip;
-                    break;
-                }
-            }
-
-            if found_end {
-                self.partial_line.extend_from_slice(&input[..end_pos]);
-
-                if self.data_len + self.partial_line.len() > self.data.len() {
-                    self.data
-                        .resize(self.data_len + self.partial_line.len() + MIN_CAPACITY, 0);
-                }
-
-                self.data[self.data_len..self.data_len + self.partial_line.len()]
-                    .copy_from_slice(&self.partial_line);
-                self.data_len += self.partial_line.len();
-
-                self.offsets[self.offsets_len] = self.data_len;
-                self.offsets_len += 1;
-
-                self.partial_line.clear();
-                read += 1;
-                self.num_rows += 1;
-                self.line_number += 1;
-                input_offset = end_pos + skip_bytes;
-
-                if read >= to_read {
-                    return Ok((read, input_offset));
-                }
-            } else {
-                self.partial_line.extend_from_slice(input);
-                return Ok((read, input.len()));
+    /// Ends a record with the last byte of `data`.
+    fn end_record(&mut self) -> Result<(), ArrowError> {
+        if self.marked && (!self.whole_text || self.data.len() >= BYTE_ORDER_MARK.len()) {
+            self.marked = false;
+            if self.data.starts_with(BYTE_ORDER_MARK) {
+                self.data.drain(..BYTE_ORDER_MARK.len());
             }
         }
+        let end = i32::try_from(self.data.len())
+            .map_err(|_| ArrowError::OffsetOverflowError(self.data.len()))?;
+        self.offsets.push(end);
+        Ok(())
+    }
 
-        let mut line_start = input_offset;
-        let mut i = input_offset;
+    /// Where the last record ends in `data`.
+    fn end(&self) -> usize {
+        self.offsets.last().map_or(0, |end| *end as usize)
+    }
 
-        while i < input.len() {
-            let (is_end, skip_bytes) = is_line_end(input, i);
-
-            if is_end {
-                let line_len = i - line_start;
-
-                if self.data_len + line_len > self.data.len() {
-                    let new_capacity =
-                        (self.data_len + line_len + estimated_size).max(self.data.len() * 2);
-                    self.data.resize(new_capacity, 0);
-                }
-
-                if line_len > 0 {
-                    self.data[self.data_len..self.data_len + line_len]
-                        .copy_from_slice(&input[line_start..i]);
-                    self.data_len += line_len;
-                }
-
-                if self.offsets_len >= self.offsets.len() {
-                    self.offsets.resize(self.offsets_len + to_read, 0);
-                }
-
-                self.offsets[self.offsets_len] = self.data_len;
-                self.offsets_len += 1;
-
-                read += 1;
-                self.num_rows += 1;
-                self.line_number += 1;
-
-                i += skip_bytes;
-                line_start = i;
-                input_offset = i;
-
-                if read >= to_read {
-                    return Ok((read, input_offset));
-                }
-
-                if input.len() == input_offset {
-                    return Ok((read, input_offset));
-                }
-            } else {
-                i += 1;
-            }
-        }
-
-        if line_start < input.len() {
-            self.partial_line.extend_from_slice(&input[line_start..]);
-            input_offset = input.len();
-        }
-
-        Ok((read, input_offset))
+    /// Whether a line has started whose end is still to come.
+    fn is_partial(&self) -> bool {
+        self.data.len() > self.end()
     }
 
     pub fn len(&self) -> usize {
-        self.num_rows
+        self.offsets.len() - 1
     }
 
     pub fn is_empty(&self) -> bool {
-        self.num_rows == 0
+        self.len() == 0
     }
 
     pub fn clear(&mut self) {
-        self.offsets_len = 1;
-        self.data_len = 0;
-        self.num_rows = 0;
+        self.data.drain(..self.end());
+        self.offsets.truncate(1);
     }
 
-    pub fn flush(&mut self) -> Result<StringRecords<'_>, ArrowError> {
-        if !self.partial_line.is_empty() {
-            if self.data_len + self.partial_line.len() > self.data.len() {
-                self.data.resize(self.data_len + self.partial_line.len(), 0);
-            }
-
-            self.data[self.data_len..self.data_len + self.partial_line.len()]
-                .copy_from_slice(&self.partial_line);
-            self.data_len += self.partial_line.len();
-
-            if self.offsets_len >= self.offsets.len() {
-                self.offsets.push(self.data_len);
-            } else {
-                self.offsets[self.offsets_len] = self.data_len;
-            }
-            self.offsets_len += 1;
-
-            self.num_rows += 1;
+    /// Takes the records, among them a last line without an end.
+    pub fn flush(&mut self) -> Result<StringArray, ArrowError> {
+        if self.is_partial() {
+            self.end_record()?;
             self.line_number += 1;
-            self.partial_line.clear();
         }
-
-        let data = std::str::from_utf8(&self.data[..self.data_len]).map_err(|e| {
-            let valid_up_to = e.valid_up_to();
-            let line_idx = self.offsets[..self.offsets_len]
-                .iter()
-                .rposition(|offset| *offset <= valid_up_to)
-                .unwrap_or(0);
-            let line_offset = self.line_number - self.num_rows;
-            let line = line_offset + line_idx;
-            ArrowError::ParseError(format!("Encountered invalid UTF-8 data at line {line}"))
-        })?;
-
-        let offsets = &self.offsets[..self.offsets_len];
-        let num_rows = self.num_rows;
-
-        self.offsets_len = 1;
-        self.data_len = 0;
-        self.num_rows = 0;
-
-        Ok(StringRecords {
-            num_rows,
-            offsets,
-            data,
-        })
-    }
-}
-
-#[derive(Debug)]
-pub struct StringRecords<'a> {
-    num_rows: usize,
-    offsets: &'a [usize],
-    data: &'a str,
-}
-
-impl<'a> StringRecords<'a> {
-    fn get(&self, index: usize) -> &'a str {
-        let start = self.offsets[index];
-        let end = self.offsets[index + 1];
-        // SAFETY: Parsing produces offsets at valid UTF-8 boundaries
-        unsafe { self.data.get_unchecked(start..end) }
+        if let Some(invalid) = self.invalid_offset() {
+            if self.strict {
+                let index = (self.offsets.iter()).rposition(|offset| *offset as usize <= invalid);
+                let line = self.line_number - self.len() + index.unwrap_or(0);
+                return Err(ArrowError::ParseError(format!(
+                    "Encountered invalid UTF-8 data at line {line}"
+                )));
+            }
+            self.repair()?;
+        }
+        let next = Vec::with_capacity(self.data.capacity());
+        let data = std::mem::replace(&mut self.data, next);
+        let mut next = Vec::with_capacity(self.offsets.len());
+        next.push(0);
+        let offsets = std::mem::replace(&mut self.offsets, next);
+        StringArray::try_new(OffsetBuffer::new(offsets.into()), data.into(), None)
     }
 
-    pub fn len(&self) -> usize {
-        self.num_rows
+    /// Where the records stop being UTF-8, each by itself: a character may not end in the next one.
+    fn invalid_offset(&self) -> Option<usize> {
+        match std::str::from_utf8(&self.data) {
+            Err(error) => Some(error.valid_up_to()),
+            Ok(text) => (self.offsets.iter())
+                .map(|offset| *offset as usize)
+                .find(|offset| !text.is_char_boundary(*offset))
+                .map(|offset| offset - 1),
+        }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.num_rows == 0
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &'a str> + '_ {
-        (0..self.num_rows).map(|x| self.get(x))
+    /// Replaces the invalid UTF-8 of the buffered lines.
+    fn repair(&mut self) -> Result<(), ArrowError> {
+        let data = std::mem::take(&mut self.data);
+        let offsets = std::mem::replace(&mut self.offsets, vec![0]);
+        for line in offsets.windows(2) {
+            let line = &data[line[0] as usize..line[1] as usize];
+            self.data.extend_from_slice(&repaired_utf8(line));
+            self.end_record()?;
+        }
+        Ok(())
     }
 }
 
@@ -694,7 +642,7 @@ mod tests {
             true,
         )]));
         let mut text = ReaderBuilder::new(schema)
-            .with_format(Format::default().with_line_sep(b';'))
+            .with_format(Format::default().with_line_sep(Some(b";"[..].into())))
             .build(Cursor::new(b"line1;line2;line3;line4;line5"))
             .unwrap();
         let batch = text.next().unwrap().unwrap();
@@ -710,5 +658,86 @@ mod tests {
         assert_eq!("line5", value.value(4));
         assert_eq!(5, batch.num_rows());
         assert_eq!(1, batch.num_columns());
+    }
+
+    /// Divides every input of up to seven of these characters, whole and in any two pieces.
+    #[test]
+    fn test_record_decoder_divides_lines() -> Result<(), ArrowError> {
+        const CHARACTERS: [u8; 4] = *b"ab\n\r";
+        let decode = |decoder: &mut RecordDecoder, mut input: &[u8]| {
+            let mut lines = vec![];
+            while !input.is_empty() {
+                input = &input[decoder.decode(input, 2 - decoder.len())?.1..];
+                if decoder.len() == 2 {
+                    lines.extend(decoder.flush()?.iter().flatten().map(str::to_string));
+                }
+            }
+            Ok::<_, ArrowError>(lines)
+        };
+        for length in 0..=7 {
+            for number in 0..CHARACTERS.len().pow(length) {
+                let digit = |place| number / CHARACTERS.len().pow(place) % CHARACTERS.len();
+                let input = (0..length).map(|place| CHARACTERS[digit(place)]);
+                let input = input.collect::<Vec<_>>();
+                let text = String::from_utf8_lossy(&input);
+                for line_sep in [None, Some("b"), Some("\r\n"), Some("aa"), Some("aba")] {
+                    let ends = text.replace("\r\n", "\n").replace('\r', "\n");
+                    let mut expected = match line_sep {
+                        None => ends.split('\n').collect::<Vec<_>>(),
+                        Some(line_sep) => text.split(line_sep).collect(),
+                    };
+                    expected.pop_if(|line| line.is_empty());
+                    let line_sep = line_sep.map(|line_sep| line_sep.as_bytes().into());
+                    let format = Format::default().with_line_sep(line_sep);
+                    for middle in 0..=input.len() {
+                        let (start, rest) = input.split_at(middle);
+                        let mut decoder = RecordDecoder::new(&format);
+                        let mut lines = decode(&mut decoder, start)?;
+                        lines.extend(decode(&mut decoder, rest)?);
+                        lines.extend(decoder.flush()?.iter().flatten().map(str::to_string));
+                        assert_eq!(lines, expected, "{text:?} {middle}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_record_decoder_checks_each_line() -> Result<(), ArrowError> {
+        // The two lines are one valid character when they are joined.
+        let input = b"a\n\xc3\n\xa9\n";
+        let mut strict = RecordDecoder::new(&Format::default().with_strict(true));
+        strict.decode(input, 8)?;
+        let error = strict.flush().err().map(|error| error.to_string());
+        let expected = "Parser error: Encountered invalid UTF-8 data at line 2";
+        assert_eq!(error.as_deref(), Some(expected));
+
+        let mut lossy = RecordDecoder::new(&Format::default());
+        lossy.decode(input, 8)?;
+        let lines = lossy.flush()?;
+        let lines = lines.iter().flatten().collect::<Vec<_>>();
+        assert_eq!(lines, ["a", "\u{fffd}", "\u{fffd}"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_record_decoder_skips_a_byte_order_mark() -> Result<(), ArrowError> {
+        let input = b"\xef\xbb\xbfa\n\xef\xbb\xbfb";
+        for (whole_text, marked, expected) in [
+            (false, true, &["a", "\u{feff}b"][..]),
+            (false, false, &["\u{feff}a", "\u{feff}b"]),
+            (true, true, &["a\n\u{feff}b"]),
+        ] {
+            let format = Format::default();
+            let format = format.with_whole_text(whole_text).with_marked(marked);
+            let mut decoder = RecordDecoder::new(&format);
+            for byte in input {
+                decoder.decode(&[*byte], 8)?;
+            }
+            let lines = decoder.flush()?;
+            assert_eq!(lines.iter().flatten().collect::<Vec<_>>(), expected);
+        }
+        Ok(())
     }
 }

@@ -7,8 +7,6 @@ use datafusion_common::DFSchemaRef;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use lakeserve_common::spec;
 use lakeserve_common::stack::Deeper;
-use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
-use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_common_datafusion::variant::is_variant_storage_field;
@@ -21,13 +19,12 @@ use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8,
 use lakeserve_function::scalar::string::make_valid_utf8::MakeValidUtf8;
 use lakeserve_function::scalar::variant::spark_cast_to_variant::SparkCastToVariant;
 use lakeserve_function::scalar::variant::spark_variant_get::SparkVariantGet;
-use lakeserve_function::scalar::variant::spark_variant_to_json::SparkVariantToJsonUdf;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::datetime_utils::{interval_units, with_interval_units};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::coercion::in_zone;
-use crate::resolver::expression::predicate::spark_interval_metadata_for_expression;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -92,10 +89,11 @@ impl PlanResolver<'_> {
         }
 
         let to = self.cast_target(&cast_to_type, state)?;
-        let spark_interval_metadata = to
+        let units = to
             .metadata()
             .get(spec::SPARK_INTERVAL_METADATA_KEY)
-            .cloned();
+            .map(|units| spec::SparkIntervalMetadata::from_json(units))
+            .transpose()?;
         let NamedExpr { expr, name, .. } = self.resolve_cast_input(expr, schema, state).await?;
         let name = if written_out || need_rename_cast(&expr) {
             vec![format!(
@@ -113,34 +111,14 @@ impl PlanResolver<'_> {
             SparkCastMode::new(self.config.ansi_mode)
         };
         let expr = self.cast_explicitly(expr, &to, mode, schema)?;
-        let Some(metadata) = spark_interval_metadata else {
-            return Ok(NamedExpr::new(name, expr));
-        };
-        // Expressions around the cast see its field, but not the metadata of the projection.
-        let field = expr.to_field(schema)?.1;
-        let expr = if field.metadata().get(spec::SPARK_INTERVAL_METADATA_KEY) == Some(&metadata) {
-            expr
-        } else {
-            let mut field_metadata = field.metadata().clone();
-            field_metadata.insert(
-                spec::SPARK_INTERVAL_METADATA_KEY.to_string(),
-                metadata.clone(),
-            );
-            let field = Arc::new(field.as_ref().clone().with_metadata(field_metadata));
-            match expr {
-                expr::Expr::Cast(cast) => {
-                    expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
-                }
-                expr::Expr::TryCast(cast) => {
-                    expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
-                }
-                expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
+        match units {
+            // Expressions around the cast see its field, but not the metadata of the projection.
+            Some(units) => {
+                let expr = with_interval_units(expr, units, schema.as_ref())?;
+                NamedExpr::new(name, expr).with_interval_units(schema)
             }
-        };
-        Ok(NamedExpr::new(name, expr).with_metadata(vec![(
-            spec::SPARK_INTERVAL_METADATA_KEY.to_string(),
-            metadata,
-        )]))
+            None => Ok(NamedExpr::new(name, expr)),
+        }
     }
 
     /// The type that a cast names, with the units of an interval in its metadata.
@@ -220,7 +198,17 @@ impl PlanResolver<'_> {
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
         // Spark renders TIMESTAMP in the session time zone, whatever zone labels the values.
         let session_timezone = self.config.session_timezone_label();
-        if !expr_is_variant && SparkCast::applies_to_fields(&expr_field, to) {
+        if expr_is_variant {
+            let safe = mode != SparkCastMode::Fail;
+            return Ok(SparkVariantGet::get(
+                expr,
+                lit("$"),
+                Some(&cast_to_type),
+                &session_timezone,
+                safe,
+            )?);
+        }
+        if SparkCast::applies_to_fields(&expr_field, to) {
             let local = in_zone(&expr_type, &session_timezone);
             return Ok(if expr_type.is_nested() && local != expr_type {
                 let from = expr_field.as_ref().clone().with_data_type(local.clone());
@@ -272,26 +260,6 @@ impl PlanResolver<'_> {
                 ),
                 DataType::Date32,
             ),
-            (_, DataType::Utf8, _) if expr_is_variant => cast(
-                ScalarUDF::new_from_impl(SparkVariantToJsonUdf::new()).call(vec![expr]),
-                DataType::Utf8,
-            ),
-            (_, DataType::LargeUtf8, _) if expr_is_variant => cast(
-                ScalarUDF::new_from_impl(SparkVariantToJsonUdf::new()).call(vec![expr]),
-                DataType::LargeUtf8,
-            ),
-            (_, DataType::Utf8View, _) if expr_is_variant => {
-                ScalarUDF::new_from_impl(SparkVariantToJsonUdf::new()).call(vec![expr])
-            }
-            (_, to, is_try) if expr_is_variant => {
-                let service = self.ctx.extension::<PlanService>()?;
-                let data_type_string = service.plan_formatter().data_type_to_simple_string(&to)?;
-                ScalarUDF::new_from_impl(SparkVariantGet::new(is_try)).call(vec![
-                    expr,
-                    lit("$"),
-                    lit(data_type_string),
-                ])
-            }
             // Spark keeps a BINARY's bytes as the string's, unchecked; an Arrow string holds valid
             // UTF-8, so invalid sequences become U+FFFD rather than an error.
             (
@@ -324,7 +292,7 @@ fn spark_string_cast_arguments(
     expr: expr::Expr,
     schema: &DFSchemaRef,
 ) -> PlanResult<Vec<expr::Expr>> {
-    let interval = spark_interval_metadata_for_expression(&expr, schema)?;
+    let interval = interval_units(&expr, schema.as_ref())?;
     let mut arguments = vec![expr];
     if let Some(interval) = interval {
         // Physical expression serialization does not preserve intermediate field metadata.

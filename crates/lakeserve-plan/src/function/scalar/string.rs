@@ -4,14 +4,15 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
 use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{
-    ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, binary_expr, cast, expr, lit, try_cast,
-    when,
+    ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, ScalarUDFImpl, binary_expr, cast, expr,
+    lit, try_cast, when,
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use datafusion_spark::function::string::elt::SparkElt;
 use datafusion_spark::function::string::expr_fn as string_fn;
 use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
+use lakeserve_common_datafusion::type_name::spark_type_to_string;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
@@ -170,6 +171,19 @@ fn decode(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let Some(([search, result], rest)) = branches.split_first() else {
         return Err(PlanError::invalid("decode requires a search and a result"));
     };
+    if default.is_none() {
+        // Spark's default is a NULL of type STRING, which has no type in common with these.
+        let schema = input.function_context.schema;
+        for [_, result] in branches {
+            let data_type = result.get_type(schema)?;
+            if data_type.is_nested() {
+                return Err(PlanError::AnalysisError(format!(
+                    "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"decode\" due to data type mismatch: Input to `decode` should all be the same type, but it's [\"{}\", \"STRING\"].",
+                    spark_type_to_string(&data_type)?.to_uppercase()
+                )));
+            }
+        }
+    }
     let mut case = when(matches(search), result.clone());
     for [search, result] in rest {
         case.when(matches(search), result.clone());
@@ -262,7 +276,105 @@ fn left(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     if is_binary(&value, input.function_context.schema)? {
         return Ok(binary_substring(value, lit(1_i64), Some(length)));
     }
-    Ok(expr_fn::left(value, length))
+    Ok(expr_fn::left(value, count_or_zero(length)?))
+}
+
+fn right(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let (value, length) = input.arguments.two()?;
+    Ok(expr_fn::right(value, count_or_zero(length)?))
+}
+
+/// `count`, or zero for a negative one, for which DataFusion counts from the other end.
+fn count_or_zero(count: expr::Expr) -> PlanResult<expr::Expr> {
+    if let expr::Expr::Literal(value, _) = &count
+        && let ScalarValue::Int64(Some(0..)) = value.cast_to(&DataType::Int64)?
+    {
+        return Ok(count);
+    }
+    Ok(when(count.clone().lt(lit(0)), lit(0)).otherwise(count)?)
+}
+
+/// Spark's `concat_ws`, which casts the elements of an array to STRING.
+fn concat_ws(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let schema = function_context.schema;
+    let arguments = arguments
+        .into_iter()
+        .map(|argument| {
+            let from = argument.get_type(schema)?;
+            let to = SparkConcatWs::new().coerce_types(&[DataType::Utf8, from.clone()])?;
+            match to.into_iter().nth(1) {
+                Some(to @ (DataType::List(_) | DataType::LargeList(_))) if to != from => Ok(
+                    SparkCast::cast(argument, &from, &to, SparkCastMode::Legacy)?,
+                ),
+                _ => Ok(argument),
+            }
+        })
+        .collect::<PlanResult<Vec<_>>>()?;
+    Ok(ScalarUDF::from(SparkConcatWs::new()).call(arguments))
+}
+
+/// Spark's `regexp_replace`, which leaves the text before an optional position as it is.
+fn regexp_replace(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let mut arguments = input.arguments;
+    let count = arguments.len();
+    if !(3..=4).contains(&count) {
+        return Err(PlanError::invalid(format!(
+            "`regexp_replace` requires 3 or 4 arguments, got {count}"
+        )));
+    }
+    if let Some(position) = arguments.get_mut(3) {
+        let is_first = match &*position {
+            expr::Expr::Literal(value, _) => match value.cast_to(&DataType::Int64)? {
+                ScalarValue::Int64(Some(position)) if position < 1 => {
+                    return Err(PlanError::analysis(format!(
+                        "[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] The position of `regexp_replace` \
+                         must be between 1 and 2147483647 (current value = {position})."
+                    )));
+                }
+                position => position == ScalarValue::Int64(Some(1)),
+            },
+            _ => false,
+        };
+        if is_first {
+            arguments.pop();
+        } else {
+            *position = cast(position.clone(), DataType::Int32);
+        }
+    }
+    Ok(ScalarUDF::from(SparkRegex::new(SparkRegexKind::Replace)).call(arguments))
+}
+
+/// The value at an index that starts with one. Values that are all BINARY give a BINARY.
+fn elt(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
+    let elt = ScalarUDF::from(SparkElt::new());
+    let (index, values) = input.arguments.at_least_one()?;
+    let mut are_binary = !values.is_empty();
+    for value in &values {
+        are_binary &= value.get_type(schema)? == DataType::Binary;
+    }
+    if !are_binary {
+        return Ok(elt.call([vec![index], values].concat()));
+    }
+    // The function itself fails or gives NULL for an index without a value.
+    let texts = vec![lit(""); values.len()];
+    let other = cast(
+        elt.call([vec![index.clone()], texts].concat()),
+        DataType::Binary,
+    );
+    let branches = (1_i64..)
+        .zip(values)
+        .map(|(position, value)| (Box::new(lit(position)), Box::new(value)))
+        .collect();
+    Ok(expr::Expr::Case(expr::Case::new(
+        Some(Box::new(cast(index, DataType::Int64))),
+        branches,
+        Some(Box::new(other)),
+    )))
 }
 
 fn position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -540,10 +652,10 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("chr", F::udf(SparkChr::new())),
         ("collate", F::custom(collate)),
         ("collation", F::custom(collation)),
-        ("concat_ws", F::udf(SparkConcatWs::new())),
+        ("concat_ws", F::custom(concat_ws)),
         ("contains", F::custom(contains)),
         ("decode", F::custom(decode)),
-        ("elt", F::udf(SparkElt::new())),
+        ("elt", F::custom(elt)),
         ("encode", F::udf(SparkEncode::new())),
         ("endswith", F::custom(endswith)),
         ("find_in_set", F::binary(expr_fn::find_in_set)),
@@ -585,17 +697,14 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("regexp_extract", F::udf(SparkRegexpExtract::new())),
         ("regexp_extract_all", F::udf(SparkRegexpExtractAll::new())),
         ("regexp_instr", F::custom(regexp_instr)),
-        (
-            "regexp_replace",
-            F::udf(SparkRegex::new(SparkRegexKind::Replace)),
-        ),
+        ("regexp_replace", F::custom(regexp_replace)),
         (
             "regexp_substr",
             F::udf(SparkRegex::new(SparkRegexKind::Substr)),
         ),
         ("repeat", F::binary(expr_fn::repeat)),
         ("replace", F::var_arg(replace)),
-        ("right", F::binary(expr_fn::right)),
+        ("right", F::custom(right)),
         ("rpad", F::custom(|input| pad(input, false))),
         ("rtrim", F::custom(trim_reversed(expr_fn::rtrim))),
         ("sentences", F::udf(SparkSentences::new())),

@@ -12,13 +12,14 @@ use datafusion_expr::{
     Projection, ScalarUDF, WindowFrame, WindowFunctionDefinition, col, lit, when,
 };
 use lakeserve_catalog::command::CatalogCommand;
-use lakeserve_catalog::error::CatalogError;
+use lakeserve_catalog::error::{CatalogError, CatalogObject};
 use lakeserve_catalog::lakehouse::{LakehouseCreateRequest, TableAccessPurpose};
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::{
     CatalogPartitionField, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
     PartitionTransform,
 };
+use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use lakeserve_common_datafusion::catalog::{
     BucketBy, CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableSort,
@@ -42,7 +43,7 @@ use lakeserve_source::datasource::{
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::store_assignment::{
-    FieldMatch, arity_mismatch, cannot_find_data, extra_columns, quote_identifier,
+    FieldMatch, arity_mismatch, cannot_find_data, extra_columns,
 };
 use crate::resolver::state::PlanResolverState;
 
@@ -113,6 +114,9 @@ pub(super) enum WriteColumnMatch {
     ByColumns { columns: Vec<spec::Identifier> },
 }
 
+/// The write option that goes before `spark.sql.sources.partitionOverwriteMode`.
+const OVERWRITE_MODE: &str = "partitionOverwriteMode";
+
 /// A unified logical plan builder for all write or insert operations.
 pub(super) struct WritePlanBuilder {
     target: Option<WriteTarget>,
@@ -120,6 +124,8 @@ pub(super) struct WritePlanBuilder {
     format: Option<String>,
     partition_by: Vec<CatalogPartitionField>,
     insert_partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
+    /// Whether the write is skipped if its `insert_partition` exists.
+    unless_partition_exists: bool,
     bucket_by: Option<spec::SaveBucketBy>,
     sort_by: Vec<spec::SortOrder>,
     cluster_by: Vec<spec::ObjectName>,
@@ -138,6 +144,7 @@ impl WritePlanBuilder {
             format: None,
             partition_by: vec![],
             insert_partition: vec![],
+            unless_partition_exists: false,
             bucket_by: None,
             sort_by: vec![],
             cluster_by: vec![],
@@ -174,6 +181,11 @@ impl WritePlanBuilder {
     /// Sets the partitioning fields for the builder.
     pub fn with_partition_by(mut self, partition_by: Vec<CatalogPartitionField>) -> Self {
         self.partition_by = partition_by;
+        self
+    }
+
+    pub fn unless_partition_exists(mut self, unless: bool) -> Self {
+        self.unless_partition_exists = unless;
         self
     }
 
@@ -232,6 +244,7 @@ impl PlanResolver<'_> {
             format,
             partition_by,
             insert_partition,
+            unless_partition_exists,
             bucket_by,
             sort_by,
             cluster_by,
@@ -251,12 +264,16 @@ impl PlanResolver<'_> {
             return Err(PlanError::todo("CLUSTER BY for write"));
         }
         let input_schema = input.schema().inner().clone();
-        let use_session_overwrite_mode = self.config.dynamic_partition_overwrite
-            && (matches!(mode, WriteMode::Truncate)
-                || matches!(
-                    (&target, &mode),
-                    (WriteTarget::DataSource, WriteMode::Replace { .. })
-                ));
+        let dynamic_by_option = partition_overwrite_option(&options)?;
+        let overwrites_rows = matches!(mode, WriteMode::Truncate)
+            || matches!(
+                (&target, &mode),
+                (WriteTarget::DataSource, WriteMode::Replace { .. })
+            );
+        let use_session_overwrite_mode = overwrites_rows && self.config.dynamic_partition_overwrite;
+        // Iceberg reads an option of its own.
+        let overwrites_written_partitions =
+            overwrites_rows && dynamic_by_option.unwrap_or(self.config.dynamic_partition_overwrite);
         let mut write_format = format.unwrap_or_default();
         let mut sink_info = SinkInfo {
             input: input.clone(),
@@ -295,7 +312,30 @@ impl PlanResolver<'_> {
                 table,
                 column_match,
             } => {
-                let mut info = self.resolve_table_info(&table).await?;
+                // Use the existing table metadata when the table exists and the mode is
+                // "append or truncate" (as opposed to "replace or create").
+                let use_existing = matches!(
+                    mode,
+                    WriteMode::Append { .. }
+                        | WriteMode::Truncate
+                        | WriteMode::TruncateIf { .. }
+                        | WriteMode::TruncatePartitions
+                );
+                let found = self.resolve_table_info(&table).await;
+                let (table, mut info) = match found {
+                    found @ Ok(Some(_)) => (table, found?),
+                    found if !use_existing => (table, found?),
+                    missing => match self.selected_write_table(&table).await? {
+                        Some((base, options)) => {
+                            sink_info
+                                .options
+                                .push(OptionLayer::OptionList { items: options });
+                            let info = self.resolve_table_info(&base).await?;
+                            (base, info)
+                        }
+                        None => (table, missing?),
+                    },
+                };
                 if let Some(version) = self.buffered_target {
                     let current = info
                         .as_mut()
@@ -304,7 +344,7 @@ impl PlanResolver<'_> {
                     let Some(current) = current.filter(|v| v.0 == version.0) else {
                         return Err(PlanError::analysis(format!(
                             "[TABLE_OR_VIEW_NOT_FOUND] The table {} was dropped or replaced",
-                            quote_table_name(&table)
+                            quoted_name(table.parts())
                         )));
                     };
                     *current = version;
@@ -320,10 +360,11 @@ impl PlanResolver<'_> {
                     return Ok(LogicalPlanBuilder::empty(false).build()?);
                 }
                 if matches!(mode, WriteMode::ErrorIfExists) && info.is_some() {
-                    return Err(PlanError::analysis(format!(
-                        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view {} because it already exists.",
-                        quote_table_name(&table)
-                    )));
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::Table,
+                        quoted_name(table.parts()),
+                    )
+                    .into());
                 }
 
                 // Error if the mode requires an existing target but it does not exist
@@ -338,10 +379,7 @@ impl PlanResolver<'_> {
                         | WriteMode::TruncatePartitions
                 );
                 if requires_existing && info.is_none() {
-                    return Err(PlanError::analysis(format!(
-                        "[TABLE_OR_VIEW_NOT_FOUND] The table or view {} cannot be found",
-                        quote_table_name(&table)
-                    )));
+                    return Err(table_not_found(&table));
                 }
 
                 // Compute the schema for conditional truncation before potentially consuming info
@@ -351,19 +389,10 @@ impl PlanResolver<'_> {
                     None
                 };
 
-                let mut static_partition_condition = None;
+                let mut static_partition = None;
 
-                // Use the existing table metadata when the table exists and the mode is
-                // "append or truncate" (as opposed to "replace or create").
-                let use_existing = matches!(
-                    mode,
-                    WriteMode::Append { .. }
-                        | WriteMode::Truncate
-                        | WriteMode::TruncateIf { .. }
-                        | WriteMode::TruncatePartitions
-                );
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
-                    let (partition_input, column_match, condition) = self
+                    let (partition_input, column_match, partition) = self
                         .rewrite_insert_partition(
                             input,
                             column_match,
@@ -373,8 +402,17 @@ impl PlanResolver<'_> {
                         )
                         .await?;
                     input = partition_input;
-                    if matches!(mode, WriteMode::Truncate) && !use_session_overwrite_mode {
-                        static_partition_condition = condition;
+                    // A partition that the statement names whole is overwritten in either mode, as
+                    // in Spark. Iceberg's dynamic mode goes by the rows alone.
+                    let by_rows = match info.format.eq_ignore_ascii_case("iceberg") {
+                        true => use_session_overwrite_mode,
+                        false => {
+                            overwrites_written_partitions
+                                && !partition.as_ref().is_some_and(|partition| partition.whole)
+                        }
+                    };
+                    if matches!(mode, WriteMode::Truncate) && !by_rows || unless_partition_exists {
+                        static_partition = partition;
                     }
                     if !table_properties.is_empty() {
                         return Err(PlanError::invalid(
@@ -576,9 +614,11 @@ impl PlanResolver<'_> {
                         .map(|context| context.for_operation(LakehouseOperation::Write));
                 }
 
-                sink_info.mode = if let Some(condition) = static_partition_condition {
-                    SinkMode::OverwriteIf {
-                        condition: Box::new(ExprWithSource::new(condition, None)),
+                sink_info.mode = if let Some(partition) = static_partition {
+                    let condition = Box::new(ExprWithSource::new(partition.condition, None));
+                    match unless_partition_exists {
+                        true => SinkMode::AppendUnless { condition },
+                        false => SinkMode::OverwriteIf { condition },
                     }
                 } else {
                     self.resolve_write_mode(mode, schema_for_cond.as_ref(), state)
@@ -586,16 +626,22 @@ impl PlanResolver<'_> {
                 };
             }
         };
-        if use_session_overwrite_mode
-            && matches!(sink_info.mode, SinkMode::Overwrite | SinkMode::Replace)
-            && write_format.eq_ignore_ascii_case("iceberg")
-        {
-            sink_info.options.insert(
-                0,
-                OptionLayer::OptionList {
-                    items: vec![("overwrite-mode".into(), "dynamic".into())],
-                },
-            );
+        if matches!(sink_info.mode, SinkMode::Overwrite | SinkMode::Replace) {
+            if write_format.eq_ignore_ascii_case("iceberg") {
+                if use_session_overwrite_mode {
+                    sink_info.options.insert(
+                        0,
+                        OptionLayer::OptionList {
+                            items: vec![("overwrite-mode".into(), "dynamic".into())],
+                        },
+                    );
+                }
+            } else if overwrites_written_partitions {
+                sink_info.mode = SinkMode::OverwritePartitions;
+            }
+        }
+        if let Some(options) = self.session_options(&write_format) {
+            sink_info.options.insert(0, options);
         }
         sink_info.input = input;
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
@@ -762,7 +808,7 @@ impl PlanResolver<'_> {
                         options: vec![OptionLayer::TablePropertyList {
                             items: properties.to_vec(),
                         }],
-                        read_case_sensitive: self.config.case_sensitive,
+                        settings: self.read_settings(),
                     };
                     if let Some(lake_source) = registry
                         .get_lake_source_if_supported(&format)
@@ -809,7 +855,7 @@ impl PlanResolver<'_> {
                     }
                 }
                 Ok(Some(TableInfo {
-                    name: quote_table_name(table),
+                    name: quoted_name(table.parts()),
                     lakehouse_table: Some(lakehouse_table),
                     columns,
                     default_values,
@@ -1823,6 +1869,22 @@ impl PlanResolver<'_> {
     }
 }
 
+/// Whether an option of the write, which goes before the session's setting, says to overwrite only
+/// the partitions that it has rows for.
+fn partition_overwrite_option(options: &[Vec<(String, String)>]) -> PlanResult<Option<bool>> {
+    let mut items = options.iter().rev().flatten();
+    let Some((key, mode)) = items.find(|(key, _)| key.eq_ignore_ascii_case(OVERWRITE_MODE)) else {
+        return Ok(None);
+    };
+    match mode.to_ascii_lowercase().as_str() {
+        "dynamic" => Ok(Some(true)),
+        "static" => Ok(Some(false)),
+        _ => Err(PlanError::invalid(format!(
+            "invalid {key}: {mode}, expected static or dynamic"
+        ))),
+    }
+}
+
 fn resolve_partition_transform_function(
     func: spec::UnresolvedFunction,
 ) -> PlanResult<CatalogPartitionField> {
@@ -2092,14 +2154,12 @@ pub(super) fn parse_generation_expr(gen_expr_str: &str) -> PlanResult<spec::Expr
     })
 }
 
-/// A table's name, quoted as in Spark's error messages.
-pub(super) fn quote_table_name(table: &spec::ObjectName) -> String {
-    table
-        .parts()
-        .iter()
-        .map(|part| quote_identifier(part.as_ref()))
-        .collect::<Vec<_>>()
-        .join(".")
+/// The error of a command on a table that is not there.
+pub(super) fn table_not_found(table: &spec::ObjectName) -> PlanError {
+    PlanError::analysis(condition_message(
+        "TABLE_OR_VIEW_NOT_FOUND",
+        &[("relationName", &quoted_name(table.parts()))],
+    ))
 }
 
 #[cfg(test)]

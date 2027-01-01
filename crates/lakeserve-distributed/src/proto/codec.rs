@@ -109,9 +109,9 @@ use lakeserve_common_datafusion::schema_evolution::{
 use lakeserve_data_source::formats::binary::source::BinarySource;
 use lakeserve_data_source::formats::csv::CsvSource;
 use lakeserve_data_source::formats::noop::NoopSinkExec;
+use lakeserve_data_source::formats::text::rows::TextRowsSource;
 use lakeserve_data_source::formats::text::source::TextSource;
-use lakeserve_data_source::formats::text::writer::{TextSink, TextWriterOptions};
-use lakeserve_data_source::listing::delete::FileDeleteExec;
+use lakeserve_data_source::formats::text::writer::TextSink;
 use lakeserve_function::aggregate::approx_percentile::{
     PercentileAlgorithm, PercentileSpec, SparkApproxPercentile,
 };
@@ -149,6 +149,7 @@ use lakeserve_function::aggregate::tuple_sketch::TupleSketchAggregate;
 use lakeserve_function::aggregate::vector::avg::VectorAvg;
 use lakeserve_function::aggregate::vector_sum::VectorSum;
 use lakeserve_function::scalar::array::array_intersect::ArrayIntersect;
+use lakeserve_function::scalar::array::array_item::ArrayItem;
 use lakeserve_function::scalar::array::array_position::SparkArrayPosition;
 use lakeserve_function::scalar::array::arrays_zip::ArraysZip;
 use lakeserve_function::scalar::array::spark_array::SparkArray;
@@ -169,12 +170,12 @@ use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_date_format::SparkDateFormat;
 use lakeserve_function::scalar::datetime::spark_date_part::SparkDatePart;
 use lakeserve_function::scalar::datetime::spark_date_trunc::SparkDateTrunc;
-use lakeserve_function::scalar::datetime::spark_interval::SparkDayTimeIntervalToCalendarInterval;
 use lakeserve_function::scalar::datetime::spark_last_day::SparkLastDay;
 use lakeserve_function::scalar::datetime::spark_make_time::SparkMakeTime;
 use lakeserve_function::scalar::datetime::spark_make_timestamp_ntz::SparkMakeTimestampNtz;
 use lakeserve_function::scalar::datetime::spark_make_ym_interval::SparkMakeYmInterval;
 use lakeserve_function::scalar::datetime::spark_next_day::SparkNextDay;
+use lakeserve_function::scalar::datetime::spark_session_window::SparkSessionWindow;
 use lakeserve_function::scalar::datetime::spark_time::SparkTime;
 use lakeserve_function::scalar::datetime::spark_time_bucket::SparkTimeBucket;
 use lakeserve_function::scalar::datetime::spark_time_diff::SparkTimeDiff;
@@ -266,6 +267,7 @@ use lakeserve_function::scalar::string::spark_to_binary::{SparkToBinary, SparkTr
 use lakeserve_function::scalar::string::spark_to_char::SparkToChar;
 use lakeserve_function::scalar::string::spark_to_number::SparkToNumber;
 use lakeserve_function::scalar::struct_function::StructFunction;
+use lakeserve_function::scalar::text_files::{TextFileReader, TextFileWriter};
 use lakeserve_function::scalar::update_struct_field::UpdateStructField;
 use lakeserve_function::scalar::url::parse_url::ParseUrl;
 use lakeserve_function::scalar::url::spark_try_parse_url::SparkTryParseUrl;
@@ -286,7 +288,9 @@ use lakeserve_function::scalar::xml::from_xml::SparkFromXml;
 use lakeserve_function::scalar::xml::to_xml::SparkToXml;
 use lakeserve_function::scalar::xml::xpath::Xpath;
 use lakeserve_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
-use lakeserve_function::window::{SparkFirstLastValue, SparkFirstLastValueKind, SparkNtile};
+use lakeserve_function::window::{
+    SparkFirstLastValue, SparkFirstLastValueKind, SparkMergeSessions, SparkNtile,
+};
 use lakeserve_iceberg::physical_plan::{
     IcebergCommitExec, IcebergEqualityDeleteWriterExec, IcebergMergeMetadataExec,
     IcebergMetadataRelationExec, IcebergMetadataScanExec, IcebergPartitionTransformExpr,
@@ -311,6 +315,7 @@ use lakeserve_physical_plan::remote_checkpoint::{
 use lakeserve_physical_plan::schema_pivot::SchemaPivotExec;
 use lakeserve_physical_plan::show_string::ShowStringExec;
 use lakeserve_physical_plan::spark_partition_id::SparkPartitionIdExec;
+use lakeserve_physical_plan::text_rows::TextRowsExec;
 use lakeserve_source::datasource::PhysicalSinkMode;
 use lakeserve_source::lakeprocedure::LakeProcedureRootPlacement;
 use lakeserve_system_store::catalog::SystemTable;

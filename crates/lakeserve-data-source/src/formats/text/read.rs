@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
+use datafusion_common::Result;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{DataFusionError, Result};
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 
@@ -32,14 +32,6 @@ impl ReadFormat for TextReadFormat {
         _ctx: &dyn Session,
         files: &[ListingFileSample<'_>],
     ) -> Result<CompressionTypeVariant> {
-        let options = self
-            .options
-            .clone()
-            .into_table_options()
-            .map_err(DataFusionError::from)?;
-        if options.compression != CompressionTypeVariant::UNCOMPRESSED {
-            return Ok(options.compression);
-        }
         Ok(infer_listing_compression(files)?.unwrap_or(CompressionTypeVariant::UNCOMPRESSED))
     }
 
@@ -57,15 +49,12 @@ impl ReadFormat for TextReadFormat {
     }
 
     async fn scan(&self, _ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig> {
-        let mut options = self
-            .options
-            .clone()
-            .into_table_options()
-            .map_err(DataFusionError::from)?;
-        options.compression = input.compression;
-
-        let line_sep = options.line_sep.map(|c| c as u8);
-        let file_source = Arc::new(TextSource::new(input.schema, options.whole_text, line_sep));
+        let line_sep = self.options.line_sep.as_deref();
+        let file_source = Arc::new(TextSource::new(
+            input.schema,
+            self.options.whole_text,
+            line_sep.map(|line_sep| line_sep.as_bytes().into()),
+        ));
 
         let config = FileScanConfigBuilder::new(input.object_store_url, file_source)
             .with_file_groups(input.file_groups)
@@ -74,7 +63,7 @@ impl ReadFormat for TextReadFormat {
             .with_projection_indices(input.projection)?
             .with_limit(input.limit)
             .with_output_ordering(input.output_ordering)
-            .with_file_compression_type(FileCompressionType::from(options.compression))
+            .with_file_compression_type(FileCompressionType::from(input.compression))
             .with_preserve_order(input.preserve_order)
             .with_output_partitioning(input.output_partitioning)
             .build();

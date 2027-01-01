@@ -12,7 +12,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 [Status](README.md#status).
 
 > **Unknown option keys are ignored** without a warning, as in Iceberg's Spark source.
-> Unimplemented options that would change a result, such as incremental reads, fail the statement.
+> Unimplemented options that would change a result fail the statement.
 > See [Rejected options](#rejected-options) and [Options without effect](#options-without-effect).
 > Table properties are never rejected. An unimplemented standard property is stored and has no
 > effect.
@@ -40,14 +40,16 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 | Time travel by timestamp | Experimental | SQL `TIMESTAMP AS OF`, the `timestampAsOf` read option and Iceberg's `as-of-timestamp` read option. |
 | Branches and tags | Stable | `ALTER TABLE ... CREATE`, `REPLACE` and `DROP BRANCH` or `TAG`, with Iceberg's retention clauses. Reads of a branch or tag. The `fast_forward` procedure. |
 | Snapshot expiry | Experimental | The `expire_snapshots` procedure, run when called. See [Maintenance and file deletion](#maintenance-and-file-deletion). |
-| Writes to a branch | Not implemented | The `branch` write option is rejected, and so is writing to `table.branch_<name>`. |
-| Write-audit-publish | Not implemented | The `wap-id` write option is rejected. A table with `write.wap.enabled=true` rejects every write. `publish_changes` and `cherrypick_snapshot` are not implemented. |
+| Writes to a branch | Experimental | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` of `table.branch_<name>`, and the `branch` write option. See [Branches](#branches). |
+| Write-audit-publish | Experimental | `spark.wap.branch` and `spark.wap.id` for tables with `write.wap.enabled=true`, `publish_changes` and `cherrypick_snapshot`. See [Write-audit-publish](#write-audit-publish). |
 | Name mapping | Stable | `schema.name-mapping.default` resolves columns of data files without field IDs. Schema changes update the mapping. |
 | Sort order and distribution | Stable | `ALTER TABLE ... WRITE ORDERED BY`, `LOCALLY ORDERED BY`, `DISTRIBUTED BY PARTITION` and `UNORDERED`. Writes follow `write.distribution-mode` as Iceberg's Spark integration does. |
 | Copy-on-write and merge-on-read | Stable | Per command, with `write.delete.mode`, `write.update.mode` and `write.merge.mode`. Copy-on-write unless set. |
 | Isolation levels | Stable | `serializable` (default) or `snapshot`, per command with `write.delete.isolation-level`, `write.update.isolation-level` and `write.merge.isolation-level`. Appends never conflict. `INSERT OVERWRITE` and dynamic overwrites are checked only when the `isolation-level` write option is set. |
 | Table statistics (Puffin) | Experimental | `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` write theta sketches (`apache-datasketches-theta-v1`) with `ndv`, which planning reads. Also two [Lakeserve blob types](#lakeserve-extensions). No partition statistics. |
 | Metadata tables | Stable | `entries`, `files`, `data_files`, `delete_files`, `history`, `manifests`, `metadata_log_entries`, `partitions`, `position_deletes`, `refs`, `snapshots`, and `statistics` (Lakeserve's own), read as `<table>.<name>`. `all_entries`, `all_files`, `all_data_files`, `all_delete_files` and `all_manifests` cover every retained snapshot. The `row` column of `position_deletes` is always NULL. |
+| Change feed | Experimental | `<table>.changes`: the rows that each snapshot inserted and deleted. See [Changes](#changes). |
+| Metadata columns | Stable | `_file`, `_pos`, `_spec_id` and `_partition` of each row and, in format version 3, `_row_id` and `_last_updated_sequence_number`. A query reads them by name, as in `SELECT *, _file FROM t`; `*` leaves them out. Not in the conditions and assignments of `UPDATE`, `DELETE` and `MERGE`. `_deleted`, which also returns deleted rows, is not supported. |
 | Time travel on metadata tables | Experimental | `<table>.files VERSION AS OF ...` and the read options of [time travel](#time-travel). `history`, `metadata_log_entries`, `refs` and `snapshots` are the same as of any snapshot, as in Spark. The `all_` tables and `statistics` are rejected. |
 | ORC and Avro data files | Not implemented | Lakeserve writes Parquet only, whatever `write.format.default` says. Reading ORC or Avro data files fails. |
 | Table encryption | Not implemented | Encryption keys and `key_metadata` are ignored. An encrypted table cannot be read. |
@@ -79,6 +81,100 @@ SELECT * FROM events TIMESTAMP AS OF '2019-01-29 00:37:58';
   as-of-timestamp to select which table snapshot to scan` (naming the other option).
 - A time before the first snapshot log entry fails with `Cannot find a snapshot older than` and
   the time, such as `2017-11-16T22:31:08.123+00:00`.
+
+### Branches
+
+```sql
+ALTER TABLE events CREATE BRANCH audit;
+INSERT INTO events.branch_audit SELECT * FROM staged_events;
+SELECT count(*) FROM events.branch_audit;
+CALL system.fast_forward('events', 'main', 'audit');
+```
+
+- `table.branch_<name>` reads and writes the branch. `table.tag_<name>`, `table.snapshot_id_<id>`
+  and `table.at_timestamp_<milliseconds>` can only be read: a write fails with `Cannot write to
+  table with time travel`. The prefixes are lowercase, and a name with one cannot be combined with
+  `VERSION AS OF` or `TIMESTAMP AS OF`.
+- Every statement that writes rows takes a branch: `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`,
+  `MERGE` and `TRUNCATE`. So does a DataFrame write with the option `branch`. The branch must exist.
+- A write reads, checks for conflicts and commits against the branch alone: commits to `main`
+  neither conflict with it nor appear in it.
+- The schema, partitioning and properties belong to the table, so all branches share them.
+
+### Write-audit-publish
+
+Statements that name only the table can write to a branch, or stage their snapshots, for checks before
+others see the rows. The table takes part with the property `write.wap.enabled=true`; others ignore
+the two settings.
+
+```sql
+ALTER TABLE events SET TBLPROPERTIES ('write.wap.enabled' = 'true');
+
+-- On a branch
+SET spark.wap.branch = audit;
+INSERT INTO events SELECT * FROM staged_events;
+SELECT count(*) FROM events;
+RESET spark.wap.branch;
+CALL system.fast_forward('events', 'main', 'audit');
+
+-- Or as a staged snapshot
+SET spark.wap.id = load_17;
+INSERT INTO events SELECT * FROM staged_events;
+RESET spark.wap.id;
+CALL system.publish_changes('events', 'load_17');
+```
+
+- With `spark.wap.branch`, every write goes to that branch, and the first creates it from `main`.
+  Reads use the branch once it exists. A branch, tag or snapshot that the statement names goes first.
+- With `spark.wap.id`, a write adds its snapshot to the table without making it current: reads do not
+  see it. `spark.wap.id` together with `spark.wap.branch` is an error.
+- `publish_changes` applies the snapshot staged under an ID, and `cherrypick_snapshot` one by its
+  snapshot ID. A snapshot made from the current one becomes current itself. Otherwise a new snapshot
+  applies its changes, which must be an append, or replaced partitions that nothing was added to since.
+  Each ID can be published once.
+- `DELETE` of whole files and `TRUNCATE` are staged like other writes. Iceberg's Spark integration
+  applies these to the table at once.
+- `CREATE TABLE ... AS SELECT` of a table that sets `write.wap.enabled=true` fails while one of the
+  settings is set. Create the table first.
+
+### Changes
+
+`<table>.changes` has a row for each row that a snapshot of the table's history inserted or deleted:
+
+```sql
+SELECT id, _change_type, _commit_snapshot_id FROM events.changes ORDER BY _change_ordinal;
+```
+
+Beside the columns that the table has now, it has `_change_type` (`INSERT` or `DELETE`),
+`_change_ordinal` (the place of the snapshot among those read, from 0) and `_commit_snapshot_id`.
+
+- The read options `start-snapshot-id` (exclusive) and `end-snapshot-id`, or `start-timestamp`
+  (exclusive) and `end-timestamp` in epoch milliseconds, choose the snapshots:
+  `spark.read.option("start-snapshot-id", id).table("db.events.changes")`.
+- An update is a `DELETE` and an `INSERT`. Copy-on-write rewrites whole files, so the rows that it
+  only copies appear as both too, as in Spark.
+- Snapshots that only rewrite files, such as those of `rewrite_data_files`, change no row.
+- Tables whose snapshots have delete files (`merge-on-read`) fail with an error, as in Spark.
+
+`create_changelog_view` makes a temporary view of the changes without the rows that were only
+copied:
+
+```sql
+CALL system.create_changelog_view(table => 'events', identifier_columns => array('id'));
+SELECT * FROM events_changes ORDER BY _change_ordinal;
+```
+
+- The view is named after the table, `events_changes`, or as `changelog_view` says. A view of that
+  name is replaced.
+- `options` has the read options above, as in
+  `options => map('start-snapshot-id', '42')`.
+- With `identifier_columns`, or the table's identifier fields and `compute_updates => true`, a row
+  that a snapshot deletes and one that it inserts with the same identifier are an `UPDATE_BEFORE`
+  and an `UPDATE_AFTER`. Reading the view fails if a snapshot has several rows of one identifier.
+- With `net_changes => true` the view has only what is left of all changes together: a row that one
+  snapshot inserts and a later one deletes does not appear.
+- The view reads the table when it is queried, so it also has the changes of later snapshots unless
+  `options` ends it.
 
 ### Storage credentials
 
@@ -150,6 +246,8 @@ commits a write, and an invalid value is an error.
 | `write.metadata.metrics.max-inferred-column-defaults` | `100` | If `write.metadata.metrics.default` is unset and the table has more fields, only this many get `truncate(16)` and the rest `none`. Sort order columns always keep bounds. | Stable |
 | `write.data.path` | `<table location>/data` | Where data files are written. | Stable |
 | `write.folder-storage.path` | unset | Older name of `write.data.path`, used when that is unset. | Stable |
+| `write.object-storage.enabled` | `false` | `true` puts new data and delete files below directories named by a hash of the file's name, as Iceberg does: `0110/0001/1010/11011000/<partition>/<file>`. An object store limits the requests for keys that start alike, and this spreads them. Files written before stay where they are. Writes fail if the older `write.object-storage.path` is set too. | Experimental |
+| `write.object-storage.partitioned-paths` | `true` | `false` leaves the partition out of the hashed paths. | Experimental |
 | `write.metadata.compression-codec` | `none` | `none` or `gzip` (written as `.gz.metadata.json`) for new metadata files. | Stable |
 | `write.metadata.previous-versions-max` | `100` | Earlier metadata files kept in the metadata log. | Stable |
 | `write.metadata.delete-after-commit.enabled` | `false` | `true` deletes the metadata files a commit drops from the metadata log. | Stable |
@@ -165,7 +263,7 @@ commits a write, and an invalid value is an error.
 | `history.expire.min-snapshots-to-keep` | `1` | Newest snapshots of each branch that `expire_snapshots` keeps whatever their age, when `retain_last` is not given. A branch's own count replaces it. | Experimental |
 | `history.expire.max-ref-age-ms` | unlimited | Age of a branch's or tag's snapshot past which `expire_snapshots` drops the branch or tag. A limit the branch or tag sets itself (`RETAIN`) replaces it. `main` is never dropped. | Experimental |
 | `gc.enabled` | `true` | `false` makes `expire_snapshots` and `DROP TABLE ... PURGE` fail. Set it on a table that shares files with another table. In an `iceberg_local` catalog, `DROP TABLE` without `PURGE` deletes the directory anyway. | Experimental |
-| `write.wap.enabled` | `false` | `true` makes every write fail with an error naming the property. | Not implemented |
+| `write.wap.enabled` | `false` | Whether the table follows `spark.wap.branch` and `spark.wap.id`. See [Write-audit-publish](#write-audit-publish). | Experimental |
 
 `commit.retry.*` applies to writes and to `ALTER TABLE` on tables in a catalog. The snapshot
 procedures (`rollback_to_snapshot` and the others) and `ALTER TABLE` on a path table retry a
@@ -196,7 +294,7 @@ Lakeserve stores and ignores these. Other engines apply them as Iceberg defines.
 | `write.orc.*`, `write.delete.orc.*` | Iceberg's | ORC data and delete files. | Not implemented |
 | `write.manifest.compression-codec`, `write.manifest.compression-level`, `write.manifest-lists.enabled` | Iceberg's | Manifest file compression. | Not implemented |
 | `write.metadata.path` | `<table location>/metadata` | Where metadata files are written. | Not implemented |
-| `write.object-storage.enabled`, `write.object-storage.partitioned-paths`, `write.object-storage.path` | Iceberg's | Hashed object-storage file layout. | Not implemented |
+| `write.object-storage.path` | unset | Older name of a data location. Writes of a table with `write.object-storage.enabled` fail if it is set, as in Iceberg. Use `write.data.path`. | Not implemented |
 | `write.location-provider.impl` | unset | Custom location provider. | Not implemented |
 | `write.summary.partition-limit` | `0` | Partition summaries in snapshot summaries. | Not implemented |
 | `write.upsert.enabled` | `false` | Upsert writes. | Not implemented |
@@ -798,6 +896,9 @@ Option names are case-insensitive.
 | `branch` (`tag`, `ref`, `use_ref`, `iceberg.ref`) | unset | Reads the snapshot that this branch or tag names. `main` is the current snapshot. | Stable |
 | `timestampAsOf` (`timestamp_as_of`) | unset | Reads the snapshot current at this time: RFC 3339 (`2024-01-02T03:04:05Z`), or `yyyy-MM-dd HH:mm:ss[.SSS]` with a space or `T`, as UTC. Not epoch milliseconds. | Experimental |
 | `as-of-timestamp` | unset | The same, in epoch milliseconds, as in Iceberg. Not allowed with `snapshot-id`, a branch or tag, or `timestampAsOf`. | Experimental |
+| `start-snapshot-id` | unset | An incremental read: only the rows that `append` snapshots after this one added, as they were added. Rows deleted or overwritten later are read too; what an `overwrite` or `delete` snapshot wrote is not. Ends at the current snapshot, or at the head of `branch`. The start must be an ancestor of the end. | Experimental |
+| `end-snapshot-id` | unset | The last snapshot of an incremental read. | Experimental |
+| `start-timestamp`, `end-timestamp` | unset | Only for [`<table>.changes`](#changes): the changes of snapshots after the one time, up to the other, in epoch milliseconds. | Experimental |
 | `metadata_as_data_read` (`metadataAsDataRead`; table property `option.metadata_as_data_read`) | `false` | No effect. Scans list their snapshot's files in the plan, and read them as they are listed when they are not cached (see `iceberg.stream_files`). Accepted so that reads and tables that set it keep working. | Not implemented |
 | storage options (`s3.*`, `gcs.*`, `adls.*`) | unset | Credentials of the read. See [Storage credentials](#storage-credentials). | Experimental |
 
@@ -817,7 +918,9 @@ Option names are case-insensitive.
 | `compression-level` | `write.parquet.compression-level` | Overrides the table's compression level for this write. | Stable |
 | `shred-variants` (`shredVariants`, `shred_variants`) | `write.parquet.shred-variants` | Overrides whether `variant` columns are written shredded. | Experimental |
 | `variant-inference-buffer-size` (`variantInferenceBufferSize`, `variant_inference_buffer_size`) | `write.parquet.variant-inference-buffer-size` | Overrides the rows buffered to infer the shredding schema. | Experimental |
-| `branch`, `wap-id` | unset | Rejected. See [Rejected options](#rejected-options). | Not implemented |
+| `branch` | `main` | Branch the write commits to, which must exist. See [Branches](#branches). | Experimental |
+| `snapshot-property.<key>` | unset | Adds `<key>`, in lower case, to the summary of the write's snapshot, which `table.snapshots` shows. A key that Iceberg sets itself, such as `added-records`, is an error. | Experimental |
+| `wap-id`, `wap-branch` | `spark.wap.id`, `spark.wap.branch` | See [Write-audit-publish](#write-audit-publish). | Experimental |
 
 ### Rejected options
 
@@ -826,12 +929,7 @@ Ignoring these would change a result, so a read or write that sets one fails at 
 
 | Option | Scope | Iceberg meaning | Status |
 |---|---|---|---|
-| `start-snapshot-id`, `end-snapshot-id` | read | Incremental reads of the rows appended after one snapshot, up to another. | Not implemented |
-| `start-timestamp`, `end-timestamp` | read | Changelog reads between two times. | Not implemented |
 | `scan-task-set-id` | read | Reads a scan task set that a Spark procedure planned. | Not implemented |
-| `branch` | write | Writes to a branch. | Not implemented |
-| `wap-id` | write | Stages the write for write-audit-publish. | Not implemented |
-| `snapshot-property.<key>` | write | Custom snapshot summary properties. | Not implemented |
 | `rewritten-file-scan-task-set-id` | write | Files that a rewrite replaces. | Not implemented |
 | `output-spec-id` | write | Partition spec of the written files. | Not implemented |
 
@@ -870,20 +968,25 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `rollback_to_snapshot` | `table`, `snapshot_id` | Makes an ancestor of the current snapshot current. Returns `previous_snapshot_id`, `current_snapshot_id`. | Stable |
 | `rollback_to_timestamp` | `table`, `timestamp` | Makes current the snapshot that was current at the timestamp. Returns the same columns. | Stable |
 | `set_current_snapshot` | `table`, `snapshot_id` or `ref` (exactly one) | Makes any snapshot, or the one a branch or tag names, current. Returns the same columns. | Stable |
+| `cherrypick_snapshot` | `table`, `snapshot_id` | Applies the changes of a snapshot that is not in the current history. See [Write-audit-publish](#write-audit-publish). Returns `source_snapshot_id`, `current_snapshot_id`. | Experimental |
+| `publish_changes` | `table`, `wap_id` | `cherrypick_snapshot` of the snapshot staged under `wap_id`. | Experimental |
 | `fast_forward` | `table`, `branch`, `to` | Moves `branch` to the head of `to`, which must descend from it. Returns `branch_updated`, `previous_ref`, `updated_ref`. | Stable |
 | `ancestors_of` | `table`, `snapshot_id` (optional) | Lists the snapshot (default current) and its ancestors. Returns `snapshot_id`, `timestamp` (milliseconds). | Stable |
+| `create_changelog_view` | `table`, `changelog_view`, `options`, `compute_updates`, `identifier_columns`, `net_changes` (all but `table` optional) | Creates a temporary view of the rows that changed. See [Changes](#changes). Returns `changelog_view`. | Experimental |
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
 | `materialize_index` | `table`, `index_name`, `where`, `max_files`, `max_bytes`, `dry_run`, `verify` (first two required) | [Builds missing text indexes](#materializing-an-index) for a bounded batch of Parquet files. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
+| `add_files` | `table`, `source_table`, `partition_filter`, `check_duplicate_files`, `parallelism` (first two required) | Lists existing Parquet files in the table, without moving or rewriting them. See [`add_files`](#add_files). Returns `added_files_count`, `changed_partition_count`. | Experimental |
+| `rewrite_manifests` | `table`, `use_caching`, `spec_id`, `sort_by` (all but `table` optional) | Lists the files of the current snapshot in new manifests of about `commit.manifest.target-size-bytes`, ordered by their partitions, in one `replace` snapshot. It rewrites the manifests of the partition spec `spec_id` (default the table's current one) and orders by the partition fields `sort_by` first. Files keep their sequence numbers and row IDs. With nothing to improve, it adds no snapshot. `use_caching` has no effect. Returns `rewritten_manifests_count`, `added_manifests_count`. | Experimental |
+| `register_table` | `table`, `metadata_file` | Creates `table` in the catalog from the metadata file of an Iceberg table in storage, such as one whose catalog entry was dropped. See [`register_table`](#register_table). Returns `current_snapshot_id`, `total_records_count`, `total_data_files_count`. | Experimental |
 | `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
 | `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode` (all but `table` optional) | Lists or deletes old files that no snapshot names. See [orphan file safety](#remove_orphan_files). | Experimental |
 
 These procedures are Not implemented:
 
-- `rewrite_manifests` and `rewrite_position_delete_files` fail with an
-  error pointing to Spark or the catalog's table optimizers.
-- `cherrypick_snapshot`, `publish_changes`, `add_files`, `migrate`, `snapshot`, `register_table`,
-  `create_changelog_view`, `compute_partition_stats` and `rewrite_table_path` are rejected.
+- `rewrite_position_delete_files` fails with an error pointing to Spark or the catalog's table
+  optimizers.
+- `migrate`, `snapshot`, `compute_partition_stats` and `rewrite_table_path` are rejected.
 
 Any other name in the `system` namespace is an unknown procedure.
 
@@ -924,6 +1027,50 @@ snapshots added since), and deletes with the lock released.
 procedure. Deletions are restricted to the table directory, not a separate data directory. Do
 not share that directory or files with another table unless garbage collection is disabled
 (`gc.enabled=false`).
+
+### `add_files`
+
+```sql
+CALL system.add_files(
+  table => 'db.events',
+  source_table => '`parquet`.`s3://bucket/exports/events`',
+  partition_filter => map('day', '2026-01-05'));
+```
+
+Lists the Parquet files of a directory in the table, in one `append` snapshot. Only their footers
+are read: the files stay where they are and are not rewritten. `source_table` is `` `parquet` `` and
+the directory, which must be in the table's store (the same bucket), or a Parquet table of a catalog.
+Files whose names start with `_` or `.` are left out.
+
+- A file without Iceberg field IDs is read by its column names. For that the table gets the property
+  `schema.name-mapping.default`, unless it has one. A column that a file does not have is NULL.
+- The table's partitions come from directories such as `day=2026-01-05`, so the table needs a
+  partition spec of the same columns with the `identity` transform. `partition_filter` adds the files
+  of some partitions only.
+- The bounds in the files' footers are kept, so queries skip added files as they do others.
+- A call that names a file which is already in the table fails, unless `check_duplicate_files` is
+  `false`. `parallelism` (default 32) is how many footers are read at once.
+
+The files belong to the table from then on: once no snapshot has them,
+[snapshot expiry](#snapshot-expiry) **deletes** them. Do not add the files of another table that is
+still in use.
+
+### `register_table`
+
+```sql
+CALL glue.system.register_table(
+  table => 'sales.orders',
+  metadata_file => 's3://bucket/sales/orders/metadata/00042-5f0c.metadata.json');
+```
+
+The table continues from that file, whose last snapshot becomes the current one. Give the newest
+file: an older one leaves out what was committed after it. The database must exist, and the table
+must not. Glue, REST and in-memory catalogs can register tables. One in memory keeps only the
+location of the table and reads the newest metadata file there. An `iceberg_local` catalog finds its
+tables by their directories and refuses.
+
+Do not register a table that another catalog still has. Commits through one are not seen by the
+other, and its maintenance deletes files that the other still needs.
 
 ### `rewrite_data_files`
 

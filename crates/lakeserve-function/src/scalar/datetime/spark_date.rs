@@ -11,7 +11,8 @@ use lakeserve_common::utils::string::spark_trim_all;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::datetime::format::DateTimeFormat;
-use crate::scalar::datetime::utils::string_array_iter;
+use crate::scalar::datetime::timestamp_parser::plain_date;
+use crate::scalar::datetime::utils::{special_constant, string_array_iter};
 use crate::scalar::spark_string_cast::invalid_input;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -37,7 +38,7 @@ impl SparkDate {
     }
 
     pub(crate) fn string_to_date32(value: &str, is_try: bool) -> Result<Option<i32>> {
-        match parse_date_text(value) {
+        match plain_date(value).or_else(|| parse_date_text(value)) {
             Some(date) => Ok(Some(Date32Type::from_naive_date(date))),
             None if is_try => Ok(None),
             None => Err(invalid_input(value, &DataType::Date32)),
@@ -74,7 +75,16 @@ impl ScalarUDFImpl for SparkDate {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
+        let ScalarFunctionArgs {
+            args,
+            config_options,
+            ..
+        } = args;
+        if let [value] = args.as_slice()
+            && let Some(special) = special_constant(value, &DataType::Date32, &config_options)?
+        {
+            return Ok(special);
+        }
         let (arg, format) = match args.len() {
             1 => (args.one()?, None),
             2 => {
@@ -250,5 +260,27 @@ fn get_or_parse_format<'a>(
     match cache.entry(pattern.to_string()) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => Ok(entry.insert(DateTimeFormat::for_parsing(pattern)?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar::datetime::timestamp_parser::PLAIN_DATE_PATTERN;
+    use crate::scalar::datetime::timestamp_parser::tests::hostile_timestamps;
+
+    #[test]
+    fn plain_dates_are_read_as_any_other() -> Result<()> {
+        let format = DateTimeFormat::for_parsing(PLAIN_DATE_PATTERN)?;
+        let mut plain = 0;
+        for text in hostile_timestamps() {
+            if let Some(date) = plain_date(&text) {
+                plain += 1;
+                assert_eq!(Some(date), parse_date_text(&text), "{text:?}");
+                assert_eq!(date, format.parse_date_value(&text)?, "{text:?}");
+            }
+        }
+        assert!(plain > 1_000);
+        Ok(())
     }
 }

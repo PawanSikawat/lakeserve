@@ -11,7 +11,8 @@ before its rows are in the table.
 An insert is buffered when all of these hold:
 
 - it appends to an existing Iceberg table of a catalog, or to a table of a source that
-  [takes appends](architecture.md#sources-that-take-appends);
+  [takes appends](architecture.md#sources-that-take-appends). A `memory` catalog does not count, as
+  each session has its own;
 - its rows come with the statement: `VALUES`, or a Spark Connect client's local relation
   (`spark.createDataFrame(...).writeTo(...).append()`), not a query over tables;
 - it has no write options of its own and its table does not use session-scoped storage credentials;
@@ -132,10 +133,8 @@ be merged. On later appends the table's existing statistics supply that rate.
 
 Prepared files must still match the table UUID, schema, default partition spec
 and sort order when published. A compatible concurrent append can commit in
-the meantime. The coordinator rechecks write restrictions on each current
-metadata version it uses to commit. Iceberg REST has no atomic requirement on
-arbitrary table properties. When enabling write-audit-publish, drain writers
-first to avoid racing a submission already in progress.
+the meantime. Buffered rows are committed to `main`: an insert with a `branch`, or
+in a session that sets `spark.wap.branch` or `spark.wap.id`, commits on its own.
 
 Each table without explicit flush triggers has its own clock. Adaptive batching
 keeps the first commit after idle immediate. With an interval over 100 ms, a

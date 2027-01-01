@@ -28,9 +28,10 @@ use crate::physical_plan::action_schema::{
 };
 use crate::physical_plan::delete_writer_common::{self, IcebergDeleteWriterConfig};
 use crate::physical_plan::write_context::{IcebergBaseWriteContext, IcebergWriteContext};
+use crate::physical_plan::write_location::DataLocation;
 use crate::physical_plan::writer_store::WriterStore;
 use crate::spec::types::{PrimitiveType, Type};
-use crate::spec::{DataContentType, DataFile, FormatVersion, MAIN_BRANCH, TableRequirement};
+use crate::spec::{DataContentType, DataFile, FormatVersion, TableRequirement};
 
 #[derive(Debug, Clone)]
 pub struct IcebergEqualityDeleteWriterExec {
@@ -216,9 +217,9 @@ impl ExecutionPlan for IcebergEqualityDeleteWriterExec {
                         .to_string(),
                 ));
             }
-            let data_location = write_context.data_location()?;
-            let store = WriterStore::new(&context, &data_location)?;
-            let data_store_ctx = StoreContext::new(store.clone(), &data_location)?;
+            let data_location = write_context.file_location()?;
+            let store = WriterStore::new(&context, &data_location.url)?;
+            let data_store_ctx = StoreContext::new(store.clone(), &data_location.url)?;
 
             // TODO: Prefer identifier/configured equality fields over full-row keys.
             let delete_spec = EqualityDeleteSpec::full_row(current_schema, &input_schema)?;
@@ -450,7 +451,7 @@ fn project_delete_batch(
 
 async fn write_equality_delete_file(
     data_store_ctx: &crate::io::StoreContext,
-    data_url: &Url,
+    location: &DataLocation,
     writer: ArrowParquetWriter,
     partition_spec_id: i32,
     total_rows: u64,
@@ -458,7 +459,7 @@ async fn write_equality_delete_file(
 ) -> Result<DataFile> {
     let mut delete_file = delete_writer_common::write_delete_parquet_file(
         data_store_ctx,
-        data_url,
+        location,
         "equality-delete",
         writer,
         partition_spec_id,
@@ -474,7 +475,7 @@ async fn write_equality_delete_file(
 }
 
 fn commit_requirements(base_table_context: &IcebergBaseWriteContext) -> Vec<TableRequirement> {
-    vec![
+    let mut requirements = vec![
         TableRequirement::LastAssignedFieldIdMatch {
             last_assigned_field_id: base_table_context.last_column_id,
         },
@@ -487,9 +488,8 @@ fn commit_requirements(base_table_context: &IcebergBaseWriteContext) -> Vec<Tabl
         TableRequirement::DefaultSpecIdMatch {
             default_spec_id: base_table_context.default_spec_id,
         },
-        TableRequirement::RefSnapshotIdMatch {
-            r#ref: MAIN_BRANCH.to_string(),
-            snapshot_id: base_table_context.current_snapshot_id.filter(|id| *id >= 0),
-        },
-    ]
+    ];
+    let current = base_table_context.current_snapshot_id.filter(|id| *id >= 0);
+    requirements.extend(base_table_context.branch.planned_requirements(current));
+    requirements
 }

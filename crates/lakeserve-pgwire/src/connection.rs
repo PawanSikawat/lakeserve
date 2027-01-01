@@ -1242,6 +1242,7 @@ impl Shape {
             | C::ListCatalogs { .. }
             | C::ShowTableProperties { .. }
             | C::ShowTables { .. }
+            | C::ShowPartitions { .. }
             | C::ShowTableExtended { .. }
             | C::ShowFunctions { .. }
             | C::ListTables { .. }
@@ -1257,6 +1258,7 @@ impl Shape {
             | C::IsCached { .. }
             | C::DescribeQuery { .. }
             | C::ShowCreateTable { .. }
+            | C::ShowVariables { .. }
             | C::DescribeFunction { .. }
             | C::DescribeCatalog { .. }
             | C::DescribeDatabase { .. }
@@ -1265,6 +1267,9 @@ impl Shape {
             | C::SetCurrentCatalog { .. }
             | C::SetVariable { .. }
             | C::ResetVariable { .. }
+            | C::DeclareSessionVariables { .. }
+            | C::SetSessionVariables { .. }
+            | C::DropSessionVariable { .. }
             | C::CacheTable { .. }
             | C::UncacheTable { .. }
             | C::ClearCache
@@ -1272,6 +1277,11 @@ impl Shape {
             | C::DropTemporaryView { .. }
             | C::RegisterFunction { .. }
             | C::RegisterTableFunction { .. } => Shape::Command,
+            C::ExecuteImmediate {
+                variables: None, ..
+            } => Shape::Listing,
+            C::ExecuteImmediate { .. } => Shape::Command,
+            C::WithParameters { input, .. } => Shape::of_command(input.node),
             C::ShowIndexes { extended, .. } => Shape::Indexes { extended },
             C::MaterializeIndex { .. } => Shape::Write(WriteKind::MaterializeIndex),
             C::CallProcedure { procedure, .. }

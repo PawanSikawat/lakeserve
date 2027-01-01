@@ -12,7 +12,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | Statement | Status | Notes |
 |---|---|---|
 | `CREATE DATABASE`, `CREATE SCHEMA`, `CREATE NAMESPACE` | Stable | `IF NOT EXISTS`, `COMMENT`, `LOCATION` and `WITH DBPROPERTIES` are accepted. An `iceberg_local` catalog rejects a comment, properties or a location other than its own directory. |
-| `ALTER DATABASE ... SET DBPROPERTIES`, `SET LOCATION` | Not implemented | Parsed and rejected. |
+| `ALTER DATABASE ... SET DBPROPERTIES`, `UNSET DBPROPERTIES`, `SET LOCATION`, `COMMENT ON DATABASE` | Stable | Also with `SCHEMA` or `NAMESPACE`. An `iceberg_local` catalog, which has only directories, rejects them. |
 | `DROP DATABASE` | Stable | `IF EXISTS`, `CASCADE` and `RESTRICT` work. `RESTRICT`, the default, refuses a non-empty database. `CASCADE` drops each table as `DROP TABLE` without `PURGE`. |
 | `CREATE TABLE` | Stable | `USING`, `PARTITIONED BY` (columns or Iceberg transforms), `LOCATION`, `COMMENT`, `OPTIONS`, `TBLPROPERTIES`, `IF NOT EXISTS` and `OR REPLACE` work. `iceberg_rest`, `iceberg_local` and `glue` catalogs create only Iceberg tables. Only `UTF8_BINARY` collation. Iceberg tables reject `DEFAULT`, `GENERATED` and `IDENTITY` columns. |
 | `CREATE TABLE ... AS SELECT` | Stable | As `CREATE TABLE`. A column list, `SORTED BY`, bucketing and constraints are rejected. |
@@ -29,22 +29,24 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `ALTER TABLE ... WRITE ORDERED BY`, `WRITE DISTRIBUTED BY`, `WRITE UNORDERED` | Stable | Iceberg tables. |
 | `ALTER TABLE ... SET IDENTIFIER FIELDS`, `DROP IDENTIFIER FIELDS` | Stable | Iceberg tables. |
 | `ALTER TABLE ... CREATE`, `REPLACE`, `DROP BRANCH` or `TAG` | Stable | Iceberg tables with a location, with Iceberg's retention clauses. |
-| `ALTER TABLE ... ADD`, `DROP`, `RENAME PARTITION`, `RECOVER PARTITIONS`, `SET FILEFORMAT`, `PARTITION ... SET LOCATION` | Not implemented | Hive partition management. |
+| `ALTER TABLE ... ADD`, `DROP`, `RENAME PARTITION`, `SET FILEFORMAT`, `PARTITION ... SET LOCATION` | Not implemented | Hive partition management. |
 | `ALTER TABLE ... ADD CONSTRAINT`, `DROP CONSTRAINT` | Not implemented | CHECK constraints. |
 | `DROP TABLE` | Stable | `IF EXISTS` works. `PURGE` (Experimental) also deletes the files the metadata reaches, and fails with `gc.enabled=false`. In `iceberg_local` (the default of `lakeserve start`), `DROP TABLE` deletes the table's directory and data even without `PURGE`. See [file deletion](iceberg.md#maintenance-and-file-deletion). |
 | `TRUNCATE TABLE` | Stable | Iceberg tables: removes every row in one commit. Other tables must be managed (not external) and on a local file system. Not on views. |
-| `CREATE TEMPORARY VIEW`, `CREATE GLOBAL TEMPORARY VIEW` | Stable | `AS` a query, or `USING` a format with a `path` option. `OR REPLACE` works. |
+| `CREATE TEMPORARY VIEW`, `CREATE GLOBAL TEMPORARY VIEW` | Stable | `AS` a query, or `USING` a format with a `path` option. `OR REPLACE` works. A view shows what its tables have now and keeps its columns: if one that it reads is gone or has another type, create the view again. |
 | `CREATE VIEW` | Experimental | In `memory` catalogs and `iceberg_rest` catalogs whose server lists the view endpoints. Not in `iceberg_local` or `glue`. In `iceberg_rest`, `CREATE OR REPLACE VIEW` over an existing view is rejected. |
-| `ALTER VIEW` | Not implemented | Every form: `RENAME TO`, `SET`/`UNSET TBLPROPERTIES`, `AS` a query. |
+| `ALTER VIEW` | Stable | `AS` a query, `RENAME TO`, and for persistent views `SET` and `UNSET TBLPROPERTIES`. A rename creates the view under its new name and then drops the old one. |
 | `DROP VIEW` | Stable | Temporary or persistent views, with `IF EXISTS`. |
 | `CREATE FUNCTION`, `CREATE TEMPORARY FUNCTION` | Work in progress | Not yet parsed. See [user-defined functions](sql-functions.md#user-defined-functions). |
 | `DROP FUNCTION`, `DROP TEMPORARY FUNCTION` | Work in progress | Runs, but there are no user-defined functions to drop. |
 | `REFRESH FUNCTION` | Not implemented | |
-| `REFRESH TABLE` | Stable | Drops what the server holds of the table. Fails if the table does not exist. |
+| `REFRESH TABLE` | Stable | Drops what the server holds of the table, also which files it found. Fails if the table does not exist. |
+| `SHOW PARTITIONS` | Stable | Tables of files, with an optional `PARTITION (p = 1, ...)`. A table has the partitions that have directories with files. |
+| `MSCK REPAIR TABLE`, `ALTER TABLE ... RECOVER PARTITIONS` | Stable | Tables of files. Makes the table look for files again. New directories need no other registration, and `ADD`, `DROP` and `SYNC PARTITIONS` do the same. |
 | `ANALYZE TABLE ... COMPUTE STATISTICS FOR COLUMNS`, `FOR ALL COLUMNS` | Experimental | Iceberg tables: runs the `compute_table_stats` procedure. A `PARTITION` clause is rejected. |
 | `ANALYZE TABLE ... COMPUTE STATISTICS [NOSCAN]`, `ANALYZE TABLES` | Not implemented | Accepted and does nothing, since Iceberg metadata holds row counts and sizes. `ANALYZE TABLES` checks that the database exists. |
 | `COMMENT ON TABLE`, `COMMENT ON COLUMN` | Experimental | |
-| `COMMENT ON CATALOG`, `COMMENT ON DATABASE` | Not implemented | |
+| `COMMENT ON CATALOG` | Not implemented | |
 | `CREATE INDEX [IF NOT EXISTS] name ON table USING text (column)`, `DROP INDEX [IF EXISTS] name ON table` | Experimental | [Text indexes](iceberg.md#text-indexes) on Iceberg tables. Enabled by default. Specify the type explicitly. New writes and rewrites build indexes on declared columns unless `iceberg.text_indexes = false`. |
 | `SHOW INDEXES FROM table`, `SHOW INDEXES ON table` | Experimental | Lists declared indexes by name with `index_name`, `index_type` and `column_name`. This reads table metadata without opening the individual [index files](iceberg.md#text-indexes). |
 | `SHOW INDEXES EXTENDED [VERIFY] FROM table` | Experimental | [Coverage by column](iceberg.md#checking-coverage) from the current data manifests. `VERIFY` also reads index directories and requires text indexes to be enabled. |
@@ -54,9 +56,10 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 
 | Statement | Status | Notes |
 |---|---|---|
-| `INSERT INTO` | Stable | `TABLE` keyword, `PARTITION (...)` (Iceberg tables only), a column list or `BY NAME`, and a `WITH` clause before `INSERT` work. An insert of `VALUES` into an Iceberg table is buffered and committed with other inserts into the table (see [inserting rows](ingest.md)). |
-| `INSERT OVERWRITE` | Stable | As `INSERT INTO`. Static or dynamic partition overwrite (`spark.sql.sources.partitionOverwriteMode`). `IF NOT EXISTS` is rejected. |
-| `INSERT INTO ... [BY NAME] REPLACE WHERE` | Stable | Replaces the rows that match the condition. |
+| `INSERT INTO` | Stable | `TABLE` keyword, `PARTITION (...)`, a column list or `BY NAME`, and a `WITH` clause before `INSERT` work. An insert of `VALUES` into an Iceberg table is buffered and committed with other inserts into the table (see [inserting rows](ingest.md)). |
+| `INSERT ... t WITH ('key' = 'value', ...)` | Stable | The [options of this write](sql-data-sources.md), which go before the table's own, in every kind of `INSERT`. |
+| `INSERT OVERWRITE` | Stable | As `INSERT INTO`. Static or dynamic partition overwrite (`spark.sql.sources.partitionOverwriteMode`). `IF NOT EXISTS`, for tables of files, writes nothing if the partition exists; it takes a value for every partition column. |
+| `INSERT INTO ... [BY NAME] REPLACE WHERE` | Stable | Replaces the rows that match the condition, which for tables of files is on partition columns only. |
 | `FROM ... INSERT ... INSERT ...` | Stable | Several inserts into tables, each with its own `SELECT` of the shared `FROM`. They run one after another; if one fails, those before it stay. |
 | `INSERT OVERWRITE [LOCAL] DIRECTORY` | Experimental | `USING` a format with `OPTIONS`, or `STORED AS` a format. `ROW FORMAT` and `STORED AS INPUTFORMAT` are rejected. |
 | `DELETE FROM` | Stable | Iceberg tables. |
@@ -81,10 +84,12 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `PIVOT`, `UNPIVOT` | Experimental | `UNPIVOT` with `INCLUDE NULLS` or `EXCLUDE NULLS` and single or multiple value columns. |
 | `LATERAL VIEW [OUTER]` | Experimental | With the built-in generator functions. |
 | Lateral joins (`LATERAL` subquery or table function) | Experimental | A subquery may refer to the outer row in any condition and in its select list, also beneath an aggregate, `DISTINCT`, a window function, a `LIMIT` or a set operation, but not beneath `GROUPING SETS`, `ROLLUP` or `CUBE`. The outer relation is read twice for such a subquery, and may not call a function such as `rand()`. `USING` in a lateral join, and an `ON` condition on a lateral table function, are rejected. |
+| `FROM t WITH ('key' = 'value', ...)` | Stable | The options of this read of the table or of the files of ``csv.`path` ``, such as `header` or an Iceberg `branch`. The clause goes before `TABLESAMPLE` and the alias. Views and common table expressions ignore it. |
 | `TABLESAMPLE (n PERCENT)`, `TABLESAMPLE (BUCKET x OUT OF y)`, `TABLESAMPLE BERNOULLI` | Stable | A row sample. `REPEATABLE (seed)` gives the same rows for the same seed. |
 | `TABLESAMPLE SYSTEM (n PERCENT)` | Experimental | Keeps whole data files, each with the sample's probability. Only on a direct table reference. Not with `REPEATABLE`, `ROWS` or `BUCKET`. |
-| `TABLESAMPLE (n ROWS)` | Not implemented | |
+| `TABLESAMPLE (n ROWS)` | Stable | As in Spark, a limit: any `n` rows of the table. `REPEATABLE` has no effect on it. |
 | `VERSION AS OF`, `FOR SYSTEM_VERSION AS OF` | Stable | Iceberg tables: a snapshot ID, or a branch or tag name. |
+| `table.branch_<name>`, `table.tag_<name>`, `table.snapshot_id_<id>`, `table.at_timestamp_<ms>` | Experimental | Iceberg tables: the table as a [branch](iceberg.md#branches), tag, snapshot or time has it. A branch can also be written. |
 | `TIMESTAMP AS OF`, `FOR SYSTEM_TIME AS OF` | Experimental | Iceberg tables. The value is a constant expression. |
 | Table-valued functions | Stable | `range` and the generator functions (`explode`, `inline`, `stack`, ...) in `FROM`. Named arguments are rejected except for generator functions. |
 | `REPARTITION` and `COALESCE` hints | Stable | `/*+ REPARTITION(n, col, ...) */` and `/*+ COALESCE(n) */`. Without a count, `REPARTITION` uses the query's partitions. |
@@ -113,12 +118,15 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `EXPLAIN` | Stable | Modes below. |
 | `SET key = value` | Stable | Sets a session setting. |
 | `SET TIME ZONE` | Stable | `LOCAL`, a zone name or an interval. |
-| `SET`, `SET key`, `SET -v` | Not implemented | Listing or showing settings. |
+| `SET`, `SET key` | Stable | The settings that the session changed, or the value of one. Values that may be secret are redacted. |
+| `SET -v` | Not implemented | Listing every setting with its meaning. |
 | `RESET`, `RESET key` | Stable | |
+| `DECLARE VARIABLE`, `SET VAR`, `DROP TEMPORARY VARIABLE` | Stable | Variables of the session, with a type and a default. Columns and aliases hide them; `session.name` always means the variable. A persistent view cannot read them. |
+| `EXECUTE IMMEDIATE` | Stable | A statement as a constant string, with `USING` for its parameters and `INTO` for variables that take its row. Not nested. |
 | `USE database`, `USE DATABASE` | Stable | |
 | `USE CATALOG`, `SET CATALOG` | Experimental | |
 | `CACHE TABLE`, `UNCACHE TABLE`, `CLEAR CACHE` | Stable | Accepted for tables and views that exist, without an effect on reads: the server decides what it holds in memory. `CACHE TABLE name AS query` creates a temporary view. `spark.catalog.isCached` tells what the session asked for. |
-| `CALL [catalog.]system.procedure(...)` | Stable | Iceberg procedures `ancestors_of`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `fast_forward`, `compute_table_stats`, `rewrite_data_files`, `expire_snapshots`, `remove_orphan_files` and the experimental `materialize_index`, with positional or named arguments. Other Iceberg procedures are rejected. See [Procedures](iceberg.md#procedures). |
+| `CALL [catalog.]system.procedure(...)` | Stable | Iceberg procedures `ancestors_of`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `cherrypick_snapshot`, `publish_changes`, `fast_forward`, `compute_table_stats`, `rewrite_data_files`, `expire_snapshots`, `remove_orphan_files` and the experimental `materialize_index`, with positional or named arguments. Other Iceberg procedures are rejected. See [Procedures](iceberg.md#procedures). |
 
 ### EXPLAIN modes
 
@@ -143,8 +151,6 @@ These Spark statements fail with a syntax error:
 - `CREATE`, `ALTER` and `DROP CATALOG`. Catalogs come from the server configuration.
 - `CREATE FUNCTION` (see above).
 - `ADD`/`LIST FILE`, `JAR` and `ARCHIVE`.
-- `MSCK REPAIR TABLE`, `SHOW PARTITIONS`, `SHOW CURRENT NAMESPACE`, and `REFRESH` of a path.
-- `DECLARE VARIABLE` and `EXECUTE IMMEDIATE`.
 - `INSERT WITH SCHEMA EVOLUTION`, `INSERT ... REPLACE ON` and `REPLACE USING`.
 - Change queries (`CHANGES FROM VERSION ...`).
 

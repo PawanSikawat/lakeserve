@@ -207,6 +207,22 @@ impl CachedManifest {
         cache.insert(self.key.clone(), files).await;
     }
 
+    /// The files that the snapshot which wrote the manifest gave `status`, read past the cache.
+    pub(super) async fn files_with(
+        &self,
+        status: &'static ManifestStatus,
+        store_ctx: &StoreContext,
+    ) -> Result<ResolvedManifest> {
+        resolve_manifest(
+            store_ctx.clone(),
+            self.entry.manifest_path.clone(),
+            self.key.clone(),
+            true,
+            std::slice::from_ref(status),
+        )
+        .await
+    }
+
     pub(super) async fn files(
         &self,
         cache: &ManifestCache,
@@ -257,17 +273,20 @@ pub(crate) async fn resolved_manifest(
                 path.to_owned(),
                 key.clone(),
                 inline_small,
+                &[ManifestStatus::Added, ManifestStatus::Existing],
             )
         })
         .await
         .map_err(DataFusionError::Shared)
 }
 
+/// The files of the manifest at `path` whose entries have one of `statuses`.
 async fn resolve_manifest(
     store_ctx: StoreContext,
     path: String,
     key: ManifestKey,
     inline_small: bool,
+    statuses: &'static [ManifestStatus],
 ) -> Result<ResolvedManifest> {
     let ManifestKey {
         partition_spec_id,
@@ -278,10 +297,7 @@ async fn resolve_manifest(
     read_scan_manifest(&store_ctx, &path, inline_small, move |bytes, schemas| {
         let mut files = Vec::new();
         crate::spec::Manifest::visit_avro_with_schemas(bytes, schemas, |manifest_entry| {
-            if !matches!(
-                manifest_entry.status,
-                ManifestStatus::Added | ManifestStatus::Existing
-            ) {
+            if !statuses.contains(&manifest_entry.status) {
                 return;
             }
             let mut data_file = manifest_entry.data_file;

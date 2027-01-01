@@ -14,12 +14,14 @@ use lakeserve_source::lakeprocedure::{
 };
 
 mod arguments;
+mod changelog_view;
 pub(crate) mod compute_table_stats;
 mod descriptor;
 pub(crate) mod expire_snapshots;
 mod logical;
 pub(crate) mod materialize_index;
 mod reachable;
+mod register_table;
 mod remove_orphan_files;
 pub(crate) mod rewrite_data_files;
 pub(crate) mod snapshot;
@@ -31,9 +33,13 @@ use arguments::{
 pub(crate) use compute_table_stats::commit_table_stats;
 use descriptor::IcebergProcedureType;
 pub(crate) use logical::{IcebergProcedureNode, ProcedurePlan};
+pub(crate) use register_table::register_table;
 pub use remove_orphan_files::{OrphanSweepStats, process_orphan_sweep_stats};
 pub(crate) use rewrite_data_files::{RewriteDataFilesNode, rewrite_data_files_output};
-use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
+use snapshot::{
+    CherryPick, SnapshotOperation, add_files, ancestors_output, cherry_pick,
+    commit_snapshot_operation, rewrite_manifests,
+};
 use table::{ProcedureTable, load_current_metadata};
 
 use crate::lake_source::IcebergLakeSource;
@@ -72,6 +78,13 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     call.invocation.procedure.name
                 ))
             })?;
+        if matches!(procedure_type, IcebergProcedureType::CreateChangelogView) {
+            let LakeProcedurePlanningTarget::Table { info, .. } = target else {
+                return plan_err!("Iceberg system procedures require a table target");
+            };
+            let view = changelog_view::plan_changelog_view(session, *info, call).await?;
+            return Ok(LakeProcedurePlan::TemporaryView(view));
+        }
         if matches!(procedure_type, IcebergProcedureType::ComputeTableStats) {
             let LakeProcedurePlanningTarget::Table { info, .. } = target else {
                 return plan_err!("Iceberg system procedures require a table target");
@@ -125,9 +138,7 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     LakeProcedureAccess::MetadataCommit => None,
                 }
             }
-            LakeProcedurePlanningTarget::Catalog { .. } => {
-                return plan_err!("Iceberg system procedures require a table target");
-            }
+            LakeProcedurePlanningTarget::Catalog { .. } => None,
         };
         let implementation = LogicalPlan::Extension(Extension {
             node: Arc::new(IcebergProcedureNode::try_new(call.clone(), planned_table)?),
@@ -221,6 +232,42 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::CherrypickSnapshot | IcebergProcedureType::PublishChanges => {
+            let pick = if procedure_type == IcebergProcedureType::PublishChanges {
+                CherryPick::Staged(required_string(&invocation, "wap_id")?)
+            } else {
+                CherryPick::Snapshot(required_i64(&invocation, "snapshot_id")?)
+            };
+            cherry_pick(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                pick,
+                invocation.procedure.schema(),
+            )
+            .await
+        }
+        IcebergProcedureType::RewriteManifests => {
+            rewrite_manifests(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                &invocation,
+            )
+            .await
+        }
+        IcebergProcedureType::AddFiles => {
+            add_files(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                &invocation,
+            )
+            .await
+        }
         IcebergProcedureType::ExpireSnapshots => {
             expire_snapshots::expire_snapshots(
                 ctx,
@@ -255,26 +302,28 @@ mod tests {
         ));
         for supported in [
             "rewrite_data_files",
+            "rewrite_manifests",
             "materialize_index",
             "expire_snapshots",
             "remove_orphan_files",
+            "add_files",
+            "create_changelog_view",
+            "register_table",
         ] {
             assert!(matches!(
                 source.resolve_procedure(&namespace, supported),
                 LakeProcedureResolution::Supported(_)
             ));
         }
-        for maintenance in ["rewrite_manifests", "rewrite_position_delete_files"] {
-            let resolution = source.resolve_procedure(&namespace, maintenance);
-            assert!(
-                matches!(
-                    &resolution,
-                    LakeProcedureResolution::Unsupported { reason }
-                        if reason.contains("table maintenance")
-                ),
-                "{maintenance}: {resolution:?}"
-            );
-        }
+        let resolution = source.resolve_procedure(&namespace, "rewrite_position_delete_files");
+        assert!(
+            matches!(
+                &resolution,
+                LakeProcedureResolution::Unsupported { reason }
+                    if reason.contains("table maintenance")
+            ),
+            "{resolution:?}"
+        );
         assert_eq!(
             source.resolve_procedure(&namespace, "not_an_iceberg_procedure"),
             LakeProcedureResolution::Unrecognized
@@ -342,11 +391,17 @@ mod tests {
                 "rollback_to_snapshot",
                 "rollback_to_timestamp",
                 "set_current_snapshot",
+                "cherrypick_snapshot",
                 "rewrite_data_files",
                 "materialize_index",
+                "rewrite_manifests",
                 "remove_orphan_files",
                 "expire_snapshots",
+                "add_files",
                 "ancestors_of",
+                "register_table",
+                "publish_changes",
+                "create_changelog_view",
                 "fast_forward",
                 "compute_table_stats",
             ]

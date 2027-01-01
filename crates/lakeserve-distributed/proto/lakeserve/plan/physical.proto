@@ -14,6 +14,8 @@ message ExtendedPhysicalPlanNode {
   reserved 17, 18, 19, 20;
   // The node that applied deletes to the rows of one data file, which its scan does now.
   reserved 21;
+  // The node that deleted the files that a write replaced, before the write.
+  reserved 28;
   oneof NodeKind {
     RangeExecNode range = 1;
     ShowStringExecNode show_string = 2;
@@ -39,7 +41,6 @@ message ExtendedPhysicalPlanNode {
     BarrierExecNode barrier = 25;
     SparkPartitionIdExecNode spark_partition_id = 26;
     CoalesceExecNode coalesce = 27;
-    FileDeleteExecNode file_delete = 28;
     NoopSinkExecNode noop_sink = 29;
     CsvExecNode csv = 30;
     ParquetExecNode parquet = 31;
@@ -54,6 +55,8 @@ message ExtendedPhysicalPlanNode {
     IcebergMetadataRelationExecNode iceberg_metadata_relation = 40;
     InputFileMetadataExecNode input_file_metadata = 41;
     PartitionedUnionExecNode partitioned_union = 42;
+    TextRowsExecNode text_rows = 43;
+    TextColumnRowsExecNode text_column_rows = 44;
   }
 }
 
@@ -731,6 +734,30 @@ message TextExecNode {
   optional bytes line_sep = 4;
 }
 
+// A scan of text files with the options of Spark's reader of their format
+message TextRowsExecNode {
+  bytes base_config = 1;
+  CompressionTypeVariant file_compression_type = 2;
+  repeated TextFileOption options = 3;
+  string session_timezone = 4;
+  string format = 5;
+}
+
+message TextFileOption {
+  string name = 1;
+  string value = 2;
+}
+
+// The rows that the reader of a text format finds in the texts of a column
+message TextColumnRowsExecNode {
+  bytes input = 1;
+  repeated TextFileOption options = 2;
+  string session_timezone = 3;
+  string format = 4;
+  bytes text_schema = 5;
+  bytes schema = 6;
+}
+
 message BinarySourceExecNode {
   bytes base_config = 1;
 }
@@ -812,14 +839,11 @@ message TextSinkExecNode {
   bytes input = 1;
   bytes base_config = 2;
   bytes schema = 3;
-  bytes line_sep = 4;
   CompressionTypeVariant compression_type_variant = 5;
   optional PhysicalSortExprNodeCollection sort_order = 6;
-}
-
-message FileDeleteExecNode {
-  string object_store_url = 1;
-  string path = 2;
+  string format = 7;
+  repeated TextFileOption options = 8;
+  string session_timezone = 9;
 }
 
 message MergeCardinalityCheckExecNode {
@@ -922,6 +946,7 @@ enum IcebergSnapshotUpdateKind {
   ICEBERG_SNAPSHOT_UPDATE_KIND_ROW_LEVEL_REWRITE = 5;
   ICEBERG_SNAPSHOT_UPDATE_KIND_TRUNCATE = 6;
   ICEBERG_SNAPSHOT_UPDATE_KIND_REWRITE_DATA_FILES = 7;
+  ICEBERG_SNAPSHOT_UPDATE_KIND_REWRITE_MANIFESTS = 8;
 }
 
 message IcebergCommitExecNode {
@@ -948,6 +973,8 @@ message IcebergCommitExecNode {
   bool remove_dangling_deletes = 13;
   // The UUID the table must have for the commit to go ahead, if any.
   optional string expected_table_uuid = 14;
+  // The branch the snapshot is committed to, as JSON.
+  string branch_json = 15;
 }
 
 message IcebergMetadataScanExecNode {

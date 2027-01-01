@@ -30,7 +30,8 @@ use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNode};
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::{
-    KeyGroupedPartitioning, Partitioning, RangePartitioning, create_physical_sort_exprs,
+    KeyGroupedPartitioning, Partitioning, RangePartitioning, create_physical_exprs,
+    create_physical_sort_exprs,
 };
 use lakeserve_catalog_system::planner::SystemTablePhysicalPlanner;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -42,6 +43,7 @@ use lakeserve_iceberg::IcebergPhysicalPlanner;
 use lakeserve_logical_plan::append::AppendNode;
 use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_logical_plan::monotonic_id::MonotonicIdNode;
+use lakeserve_logical_plan::observe::ObserveNode;
 use lakeserve_logical_plan::range::RangeNode;
 use lakeserve_logical_plan::remote_checkpoint::{
     RemoteCheckpointCommandNode, RemoteCheckpointRelationNode,
@@ -51,11 +53,13 @@ use lakeserve_logical_plan::schema_pivot::SchemaPivotNode;
 use lakeserve_logical_plan::show_string::ShowStringNode;
 use lakeserve_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 use lakeserve_logical_plan::spark_partition_id::SparkPartitionIdNode;
+use lakeserve_logical_plan::text_rows::TextRowsNode;
 use lakeserve_physical_plan::append::AppendExec;
 use lakeserve_physical_plan::barrier::BarrierExec;
 use lakeserve_physical_plan::catalog_command::CatalogCommandExec;
 use lakeserve_physical_plan::lake_procedure::LakeProcedureExec;
 use lakeserve_physical_plan::monotonic_id::MonotonicIdExec;
+use lakeserve_physical_plan::observe::ObserveExec;
 use lakeserve_physical_plan::range::RangeExec;
 use lakeserve_physical_plan::remote_checkpoint::{
     CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
@@ -63,10 +67,13 @@ use lakeserve_physical_plan::remote_checkpoint::{
 };
 use lakeserve_physical_plan::repartition::ExplicitRepartitionExec;
 use lakeserve_physical_plan::schema_pivot::SchemaPivotExec;
+use lakeserve_physical_plan::session_variable::SessionVariableExec;
 use lakeserve_physical_plan::show_string::ShowStringExec;
 use lakeserve_physical_plan::spark_partition_id::SparkPartitionIdExec;
+use lakeserve_physical_plan::text_rows::TextRowsExec;
 use lakeserve_plan::catalog::CatalogCommandNode;
 use lakeserve_plan::procedure::LakeProcedureNode;
+use lakeserve_plan::session_variable::SessionVariableNode;
 use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 
 pub struct ExtensionQueryPlanner {
@@ -406,6 +413,32 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 node.column_name().to_string(),
                 UserDefinedLogicalNode::schema(node).inner().clone(),
             )?)
+        } else if let Some(node) = node.as_any().downcast_ref::<TextRowsNode>() {
+            let [input] = physical_inputs else {
+                return internal_err!("TextRowsExec requires exactly one physical input");
+            };
+            Arc::new(TextRowsExec::try_new(
+                input.clone(),
+                Arc::clone(node.reader()),
+                Arc::clone(node.text_schema()),
+                UserDefinedLogicalNode::schema(node).inner().clone(),
+            )?)
+        } else if let Some(node) = node.as_any().downcast_ref::<ObserveNode>() {
+            let [input, metrics] = physical_inputs else {
+                return internal_err!("ObserveExec requires exactly two physical inputs");
+            };
+            let observed = create_physical_exprs(
+                node.observed(),
+                UserDefinedLogicalNode::schema(node),
+                session.execution_props(),
+                planning_ctx,
+            )?;
+            Arc::new(ObserveExec::new(
+                Arc::clone(input),
+                observed,
+                Arc::clone(metrics),
+                Arc::clone(node.observation()),
+            ))
         } else if let Some(node) = node.as_any().downcast_ref::<SortWithinPartitionsNode>() {
             let [input] = physical_inputs else {
                 return internal_err!("SortExec requires exactly one physical input");
@@ -479,6 +512,14 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
         } else if let Some(node) = node.as_any().downcast_ref::<CatalogCommandNode>() {
             let schema = node.schema().inner().clone();
             Arc::new(CatalogCommandExec::new(node.command().clone(), schema))
+        } else if let Some(node) = node.as_any().downcast_ref::<SessionVariableNode>() {
+            let [input] = physical_inputs else {
+                return internal_err!("SessionVariable requires exactly one physical input");
+            };
+            Arc::new(SessionVariableExec::new(
+                input.clone(),
+                node.action().clone(),
+            ))
         } else if let Some(node) = node.as_any().downcast_ref::<LakeProcedureNode>() {
             let [input] = physical_inputs else {
                 return internal_err!("LakeProcedure requires exactly one physical input");

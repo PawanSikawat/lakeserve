@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::sync::Arc;
 
 use bytes::Buf;
@@ -7,13 +7,21 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::json::reader::{ValueIter, infer_json_schema_from_iterator};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::JsonSource;
+use datafusion_common::cast::as_string_array;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion_datasource::PartitionedFile;
+use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
+use datafusion_datasource::file_stream::FileOpener;
 use datafusion_datasource_json::utils::JsonArrayToNdjsonReader;
-use object_store::{GetResultPayload, ObjectStoreExt};
+use futures::TryStreamExt;
+use lakeserve_function::scalar::json::JsonFileReader;
+use lakeserve_function::scalar::text_files::TextFileReader;
+use object_store::{GetResultPayload, ObjectMeta, ObjectStore, ObjectStoreExt};
 
+use crate::formats::text::rows::TextRowsSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{
     NanosecondTimestamps, infer_listing_compression, try_merge_normalized,
@@ -23,15 +31,75 @@ use crate::options::r#gen::JsonReadOptions;
 #[derive(Debug, Clone)]
 pub struct JsonReadFormat {
     pub(super) options: JsonReadOptions,
+    /// Reads the files when they need more than lines of strict JSON.
+    pub(super) reader: Arc<TextFileReader>,
+}
+
+/// The decompressed bytes of a file.
+async fn open(
+    store: &dyn ObjectStore,
+    object: &ObjectMeta,
+    compression: FileCompressionType,
+) -> Result<Box<dyn Read + Send>> {
+    let result = store.get(&object.location).await?;
+    Ok(match result.payload {
+        #[cfg(not(target_arch = "wasm32"))]
+        GetResultPayload::File(file, _) => compression.convert_read(file)?,
+        GetResultPayload::Stream(_) => {
+            // Fetching entire file is potentially wasteful but required for stream payloads.
+            let data = result.bytes().await?;
+            compression.convert_read(data.reader())?
+        }
+    })
+}
+
+impl JsonReadFormat {
+    fn json_reader(&self) -> Result<&JsonFileReader> {
+        match self.reader.as_ref() {
+            TextFileReader::Json(reader) => Ok(reader),
+            TextFileReader::Csv(_) => internal_err!("JSON files are not read as CSV"),
+        }
+    }
+
+    /// The schema of the first texts of the files, as Spark infers it.
+    async fn infer_text_schema(
+        &self,
+        files: &[ListingFileSample<'_>],
+        compression: FileCompressionType,
+    ) -> Result<SchemaRef> {
+        let mut schema = self.json_reader()?.infer()?;
+        let mut texts_to_read = self.options.schema_infer_max_records;
+        for group in files {
+            let batch_size = texts_to_read.clamp(1, 1024);
+            let store = Arc::clone(&group.store);
+            let opener = TextRowsSource::open_texts(&self.reader, batch_size, compression, store)?;
+            for object in &group.objects {
+                if texts_to_read == 0 {
+                    break;
+                }
+                let mut batches = opener.open(PartitionedFile::from(object.clone()))?.await?;
+                while texts_to_read > 0
+                    && let Some(batch) = batches.try_next().await?
+                {
+                    let texts = as_string_array(batch.column(0))?;
+                    for text in texts.iter().flatten().take(texts_to_read) {
+                        schema.add(text)?;
+                    }
+                    texts_to_read = texts_to_read.saturating_sub(batch.num_rows());
+                }
+            }
+        }
+        Ok(Arc::new(Schema::new(schema.finish()?)))
+    }
 }
 
 #[async_trait::async_trait]
 impl ReadFormat for JsonReadFormat {
     fn reads_as(&self, other: &dyn ReadFormat) -> bool {
-        let Self { options } = self;
+        let Self { options, reader } = self;
         (other as &dyn Any)
             .downcast_ref::<Self>()
-            .is_some_and(|other| *options == other.options)
+            .is_some_and(|other| *options == other.options && *reader == other.reader)
     }
 
     async fn infer_compression(
@@ -49,9 +117,12 @@ impl ReadFormat for JsonReadFormat {
         files: &[ListingFileSample<'_>],
         compression: CompressionTypeVariant,
     ) -> Result<SchemaRef> {
+        let file_compression_type = FileCompressionType::from(compression);
+        if self.json_reader()?.is_needed(&Schema::empty()) {
+            return self.infer_text_schema(files, file_compression_type).await;
+        }
         let mut schemas: Vec<Schema> = vec![];
         let mut records_to_read = self.options.schema_infer_max_records;
-        let file_compression_type = FileCompressionType::from(compression);
         let newline_delimited = true;
 
         'outer: for group in files {
@@ -60,17 +131,8 @@ impl ReadFormat for JsonReadFormat {
                     break 'outer;
                 }
 
-                let r = group.store.as_ref().get(&object.location).await?;
-                let decoder = match r.payload {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    GetResultPayload::File(file, _) => file_compression_type.convert_read(file)?,
-                    GetResultPayload::Stream(_) => {
-                        // Fetching entire file is potentially wasteful but required for stream payloads.
-                        let data = r.bytes().await?;
-                        file_compression_type.convert_read(data.reader())?
-                    }
-                };
-                let reader = BufReader::new(decoder);
+                let file = open(group.store.as_ref(), object, file_compression_type).await?;
+                let reader = BufReader::new(file);
                 let (schema, records_consumed) = if newline_delimited {
                     let iter = ValueIter::new(reader, None);
                     let mut count = 0;
@@ -114,10 +176,18 @@ impl ReadFormat for JsonReadFormat {
             .map_err(DataFusionError::from)?;
         options.compression = input.compression;
 
-        let source =
-            JsonSource::new(input.schema).with_newline_delimited(options.newline_delimited);
+        let source: Arc<dyn FileSource> =
+            match self.json_reader()?.is_needed(input.schema.file_schema()) {
+                true => Arc::new(TextRowsSource::try_new(
+                    input.schema,
+                    Arc::clone(&self.reader),
+                )?),
+                false => Arc::new(
+                    JsonSource::new(input.schema).with_newline_delimited(options.newline_delimited),
+                ),
+            };
 
-        let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
+        let config = FileScanConfigBuilder::new(input.object_store_url, source)
             .with_file_groups(input.file_groups)
             .with_constraints(input.constraints)
             .with_statistics(input.statistics)

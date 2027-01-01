@@ -22,12 +22,17 @@ use lakeserve_common_datafusion::rename::logical_plan::{
 };
 use lakeserve_common_datafusion::rename::table_provider::RenameTableProvider;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_source::datasource::{DataSourceRegistry, FileSample, OptionLayer, SourceInfo};
+use lakeserve_source::datasource::{
+    DataSource, DataSourceRegistry, FileSample, OptionLayer, SourceInfo,
+};
 use lakeserve_source::lakerelation::{
     LakeRelationAccess, LakeRelationResolution, LakeRelationTimeTravel,
 };
+use lakeserve_sql_analyzer::data_type::from_ast_data_type;
+use lakeserve_sql_analyzer::parser::parse_data_type;
 use rand::{RngExt, rng};
 
+use super::lookahead::Mentions;
 use super::recursion::invalid_recursive_cte;
 use super::sample::SAMPLE_ROUNDING_EPSILON;
 use crate::error::{PlanError, PlanResult};
@@ -45,6 +50,29 @@ const FILE_READ_FUNCTIONS: [(&str, Option<&str>); 5] = [
     ("read_json", Some("json")),
     ("read_iceberg", Some("iceberg")),
 ];
+
+/// A table to read, whose schema has `own` columns of its own and then its metadata columns.
+pub(super) struct TableColumns {
+    source: Arc<dyn TableSource>,
+    own: usize,
+}
+
+impl From<Arc<dyn TableSource>> for TableColumns {
+    fn from(source: Arc<dyn TableSource>) -> Self {
+        let own = source.schema().fields().len();
+        Self { source, own }
+    }
+}
+
+impl TableColumns {
+    pub(super) fn source(&self) -> &Arc<dyn TableSource> {
+        &self.source
+    }
+
+    pub(super) fn own(&self) -> usize {
+        self.own
+    }
+}
 
 /// Whether `name` is that of a table function that reads files.
 pub(crate) fn is_file_read_function(name: &spec::ObjectName) -> bool {
@@ -198,6 +226,11 @@ impl PlanResolver<'_> {
         }
 
         let reference: Vec<String> = name.clone().into();
+        // A sample of rows is taken of what the read gives, one of files is a part of it.
+        let view_read = state.view_reads.is_some().then(|| {
+            let sample = sample.clone().filter(|sample| sample.system);
+            (temporal.clone(), sample, options.clone())
+        });
         let manager = self.ctx.extension::<CatalogManager>()?;
         let data_source_registry = self.ctx.extension::<DataSourceRegistry>()?;
         // A read that names the snapshot it reads says what data it reads: the session reads
@@ -241,6 +274,7 @@ impl PlanResolver<'_> {
             Ok(state.pin_table_status(name, status))
         };
         let status = lookup(state, &reference).await;
+        let mut selected = vec![];
         let (status, catalog_reference, lake_relation) = match status {
             Ok(status) => (status, reference.clone(), None),
             // A catalog without nested namespaces may fail the request for
@@ -276,6 +310,15 @@ impl PlanResolver<'_> {
                     LakeRelationResolution::Unsupported { reason } => {
                         return Err(PlanError::unsupported(reason));
                     }
+                    LakeRelationResolution::Selected(_) if temporal.is_some() => {
+                        return Err(PlanError::analysis(format!(
+                            "Cannot do time-travel based on both table identifier and AS OF: {candidate_name}"
+                        )));
+                    }
+                    LakeRelationResolution::Selected(selection) => {
+                        selected = selection.read_options;
+                        (base_status, base_reference.to_vec(), None)
+                    }
                     LakeRelationResolution::Supported(relation) => (
                         base_status,
                         base_reference.to_vec(),
@@ -287,13 +330,16 @@ impl PlanResolver<'_> {
         };
         let table_reference = match table_reference {
             Ok(table_reference) => table_reference,
-            Err(_) if lake_relation.is_some() => state.register_relation_name(reference.clone()),
+            Err(_) if lake_relation.is_some() || !selected.is_empty() => {
+                state.register_relation_name(reference.clone())
+            }
             Err(error) => return Err(error),
         };
         // What a catalog has under a name may change at any time: a read of a table is recorded
         // where its source is made, to be asked again. Nothing else is.
         let recorded = matches!(status.kind, TableKind::Table { .. })
             && lake_relation.is_none()
+            && selected.is_empty()
             && temporal.is_none()
             && sample.is_none();
         if let Some(inputs) = &mut state.inputs {
@@ -338,15 +384,18 @@ impl PlanResolver<'_> {
                     options: options.clone(),
                 });
                 // TODO: detect duplicated keys in each set of options
-                let options = vec![
-                    OptionLayer::TablePropertyList {
-                        items: properties.clone(),
-                    },
-                    OptionLayer::OptionList { items: options },
-                    OptionLayer::OptionList {
-                        items: temporal_options,
-                    },
-                ];
+                let options = (self.session_options(format).into_iter())
+                    .chain([
+                        OptionLayer::TablePropertyList {
+                            items: properties.clone(),
+                        },
+                        OptionLayer::OptionList { items: options },
+                        OptionLayer::OptionList {
+                            items: temporal_options,
+                        },
+                        OptionLayer::OptionList { items: selected },
+                    ])
+                    .collect::<Vec<_>>();
                 let source_key = (catalog_reference.clone(), options.clone());
                 let reads_lake_relation = lake_relation.is_some();
                 let cached = match lake_relation {
@@ -384,7 +433,7 @@ impl PlanResolver<'_> {
                             bucket_by: bucket_by.clone().map(|x| x.into()),
                             sort_order: sort_by.iter().cloned().map(|x| x.into()).collect(),
                             options,
-                            read_case_sensitive: self.config.case_sensitive,
+                            settings: self.read_settings(),
                         };
                         match lake_relation {
                             Some((relation_provider, relation)) => {
@@ -424,6 +473,27 @@ impl PlanResolver<'_> {
                     Some(_) => return Err(table_sample_system_no_scan()),
                     None => table_source,
                 };
+                let data_source = data_source_registry.get_data_source(format)?;
+                let table_source =
+                    self.with_metadata_columns(data_source.as_ref(), table_source, state)?;
+                if let Some((temporal, sample, options)) = view_read {
+                    let base = manager.resolve_fully_qualified_object_name(&catalog_reference)?;
+                    let relation = reference.iter().skip(catalog_reference.len());
+                    let name = base
+                        .into_iter()
+                        .chain(relation.cloned())
+                        .collect::<Vec<_>>();
+                    let read = || {
+                        spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                            name: name.into(),
+                            temporal,
+                            sample,
+                            options,
+                        }))
+                    };
+                    let table = Some(catalog_reference.as_slice());
+                    self.record_view_read(read, table, &table_source, state)?;
+                }
                 self.resolve_table_source_with_rename(
                     table_source,
                     table_reference,
@@ -458,9 +528,10 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for temporary views",
                     ));
                 }
-                make_room_to_resolve(plan).await?;
+                make_room_to_resolve(plan.plan()).await?;
+                let plan = self.resolve_stored_view(&status, plan, state).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
-                let plan = rename_logical_plan(plan.as_ref().clone(), &names)?;
+                let plan = rename_logical_plan(plan, &names)?;
                 // The stored plan's internal field IDs belong to another resolver
                 // state. Missing-reference recovery must see only the fresh output.
                 state.register_missing_input_boundary(&plan);
@@ -487,7 +558,7 @@ impl PlanResolver<'_> {
         } = table;
         let schema = Arc::new(DFSchema::empty());
         let resolved = self.resolve_expression(name, &schema, state).await?;
-        let name_str = self.evaluate_identifier_expr(resolved, state)?;
+        let name_str = self.evaluate_identifier_expr(resolved)?;
         let name = lakeserve_sql_analyzer::expression::from_ast_object_name(
             lakeserve_sql_analyzer::parser::parse_object_name(&name_str)?,
         )?;
@@ -515,7 +586,9 @@ impl PlanResolver<'_> {
         let spec_plan = lakeserve_sql_analyzer::statement::from_ast_statement(ast)?;
         let plan = match spec_plan {
             spec::Plan::Query(query_plan) => {
-                self.look_up_tables_ahead(&query_plan, state).await;
+                let mentions = Mentions::of(&query_plan);
+                state.mention_metadata_columns(mentions.metadata_columns());
+                self.look_up_tables_ahead(mentions, state).await;
                 self.resolve_query_plan(query_plan, state).await?
             }
             _ => {
@@ -555,10 +628,7 @@ impl PlanResolver<'_> {
 
         let (lower_bound, upper_bound) = match method {
             spec::TableSampleMethod::Percent { value } => {
-                (0.0, self.resolve_sample_percent(value, state).await?)
-            }
-            spec::TableSampleMethod::Rows { value: _ } => {
-                return Err(PlanError::todo("TABLESAMPLE with ROWS"));
+                (0.0, self.resolve_sample_percent(*value, state).await?)
             }
             spec::TableSampleMethod::Bucket {
                 numerator,
@@ -595,7 +665,7 @@ impl PlanResolver<'_> {
                 "TABLESAMPLE SYSTEM expects a percentage",
             ));
         };
-        let fraction = self.resolve_sample_percent(value, state).await?;
+        let fraction = self.resolve_sample_percent(*value, state).await?;
         Ok(FileSample::new(fraction.clamp(0.0, 1.0), rng().random()))
     }
 
@@ -727,8 +797,8 @@ impl PlanResolver<'_> {
 
     /// A read of the files that the string arguments of the table function `function_name` name,
     /// such as `read_parquet('data/*.parquet')`, in `format`, or else the format that the
-    /// `format` argument or the first path's extension names. The other named arguments are the
-    /// data source's options; CSV reads the first line as the header and infers the column types
+    /// `format` argument or the first path's extension names. The `schema` argument has the columns,
+    /// such as `'a INT, b STRING'`. The other named arguments are the data source's options; CSV reads the first line as the header and infers the column types
     /// unless they say otherwise, and a `.tsv` file is read as CSV separated by tabs.
     async fn resolve_query_read_files(
         &self,
@@ -757,6 +827,7 @@ impl PlanResolver<'_> {
         }
         let extension = file_format_of_path(first);
         let mut format = format.map(str::to_string);
+        let mut schema = None;
         let mut options: Vec<(String, String)> = Vec::new();
         for (name, value) in named_arguments {
             let name = String::from(name);
@@ -770,6 +841,11 @@ impl PlanResolver<'_> {
                     )));
                 }
                 format = Some(value.to_ascii_lowercase());
+            } else if name.eq_ignore_ascii_case("schema") {
+                // The names and types of columns, or a struct of them.
+                let columns = parse_data_type(&value)
+                    .or_else(|_| parse_data_type(&format!("STRUCT<{value}>")))?;
+                schema = Some(from_ast_data_type(columns)?.into_schema("value", true));
             } else {
                 options.push((name, value));
             }
@@ -801,7 +877,7 @@ impl PlanResolver<'_> {
         }
         let source = spec::ReadDataSource {
             format: Some(format),
-            schema: None,
+            schema,
             options,
             paths,
             predicates: vec![],
@@ -858,6 +934,21 @@ impl PlanResolver<'_> {
             return Err(PlanError::todo("data source predicates"));
         }
         let format = format.unwrap_or_else(|| self.config.default_table_file_format.clone());
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        // A read of files lists them when it runs, while one of a table format reads the state of
+        // the table that its source found. A source with storage credentials of its own stays, as
+        // it has the only connection that uses them.
+        let view_read = (state.view_reads.is_some()
+            && file_sample.is_none()
+            && !options.iter().any(|(key, _)| is_storage_option_key(key))
+            && registry.get_lake_source_if_supported(&format)?.is_some())
+        .then(|| spec::ReadDataSource {
+            format: Some(format.clone()),
+            schema: schema.clone(),
+            options: options.clone(),
+            paths: paths.clone(),
+            predicates: vec![],
+        });
         // Only Iceberg reads use storage credentials; any other source would ignore them and
         // read with the server's own.
         if !format.eq_ignore_ascii_case("iceberg")
@@ -880,12 +971,13 @@ impl PlanResolver<'_> {
             bucket_by: None,
             sort_order: vec![],
             // TODO: detect duplicated keys in the set of options
-            options: vec![OptionLayer::OptionList {
-                items: options.into_iter().collect(),
-            }],
-            read_case_sensitive: self.config.case_sensitive,
+            options: (self.session_options(&format).into_iter())
+                .chain([OptionLayer::OptionList {
+                    items: options.into_iter().collect(),
+                }])
+                .collect(),
+            settings: self.read_settings(),
         };
-        let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let data_source = registry.get_data_source(&format)?;
         let recorded = state.inputs.is_some().then(|| info.clone());
         let table_source = data_source.create_source(&self.ctx.state(), info).await?;
@@ -900,6 +992,11 @@ impl PlanResolver<'_> {
                 .ok_or_else(table_sample_system_no_scan)?,
             None => table_source,
         };
+        let table_source = self.with_metadata_columns(data_source.as_ref(), table_source, state)?;
+        if let Some(read) = view_read {
+            let read = || spec::ReadType::DataSource(Box::new(read));
+            self.record_view_read(read, None, &table_source, state)?;
+        }
         self.resolve_table_source_with_rename(
             table_source,
             UNNAMED_TABLE,
@@ -929,15 +1026,41 @@ impl PlanResolver<'_> {
         )
     }
 
+    /// The table of `data_source` with those of its metadata columns that the statement names.
+    fn with_metadata_columns(
+        &self,
+        data_source: &dyn DataSource,
+        table_source: Arc<dyn TableSource>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<TableColumns> {
+        let names = state.metadata_columns();
+        if names.is_empty() {
+            return Ok(table_source.into());
+        }
+        let own = table_source.schema().fields().len();
+        let source = data_source.with_metadata_columns(&table_source, names)?;
+        // A kept plan is compared with the table as a read of its name gives it, without them.
+        if source.schema().fields().len() > own
+            && let Some(inputs) = &mut state.inputs
+        {
+            inputs.others = true;
+        }
+        Ok(TableColumns { source, own })
+    }
+
     pub(super) fn resolve_table_source_with_rename(
         &self,
-        table_source: Arc<dyn TableSource>,
+        table_source: impl Into<TableColumns>,
         table_reference: impl Into<TableReference>,
         projection: Option<Vec<usize>>,
         filters: Vec<datafusion_expr::expr::Expr>,
         fetch: Option<usize>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        let TableColumns {
+            source: table_source,
+            own,
+        } = table_source.into();
         let schema = table_source.schema();
 
         let has_duplicates = {
@@ -969,7 +1092,12 @@ impl PlanResolver<'_> {
         );
 
         if !has_duplicates {
-            let names = state.register_fields(table_scan.schema().fields());
+            let names = (table_scan.schema().fields().iter().enumerate())
+                .map(|(index, field)| match index < own {
+                    true => state.register_field(field),
+                    false => state.register_metadata_field_name(field.name()),
+                })
+                .collect::<Vec<_>>();
             let plan = rename_logical_plan(table_scan, &names)?;
             // Physical column names (including names such as "#0") are not
             // resolver field IDs. Only the renamed output is a resolution input.

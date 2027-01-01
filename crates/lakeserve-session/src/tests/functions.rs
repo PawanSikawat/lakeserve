@@ -20,7 +20,11 @@ const REVIEWED: &str = include_str!("reviewed_functions.txt");
 
 /// Calls of the scalar functions that plans can name and that a session does not list, which
 /// have no examples of their own.
-const UNLISTED: [(&str, &str); 21] = [
+const UNLISTED: [(&str, &str); 22] = [
+    (
+        "array",
+        "SELECT array(a, b)[a] FROM VALUES (1, 2) AS t(a, b)",
+    ),
     (
         "approx_top_k_estimate",
         "SELECT approx_top_k_estimate(approx_top_k_accumulate(v)) FROM VALUES (1), (2) AS t(v)",
@@ -732,7 +736,7 @@ async fn unsupported_spark_functions_are_not_listed_and_their_calls_fail() -> Re
     let listed = rows_of(&tables.sql("SHOW FUNCTIONS").await?)?;
     // `CAST(expr AS type)` is syntax that Spark lists as a function.
     assert!(listed.iter().any(|name| name == "cast"));
-    for name in ["measure", "reflect", "session_window", "st_srid", "to_avro"] {
+    for name in ["measure", "reflect", "st_srid", "to_avro"] {
         assert!(!listed.iter().any(|listed| listed == name), "{name}");
         let described = format!("DESCRIBE FUNCTION {name}");
         assert!(tables.sql(&described).await.is_err(), "{described}");
@@ -768,7 +772,7 @@ async fn unsupported_spark_functions_are_not_listed_and_their_calls_fail() -> Re
     assert!(
         error
             .to_string()
-            .contains("unknown function: no_such_function"),
+            .contains("[UNRESOLVED_ROUTINE] Cannot resolve routine `no_such_function`"),
         "{sql}: {error}"
     );
     Ok(())

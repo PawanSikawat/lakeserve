@@ -37,6 +37,11 @@ pub trait CatalogProvider: Send + Sync {
         Ok(())
     }
 
+    /// Whether the catalog belongs to one session, so that no other session has its tables.
+    fn is_of_one_session(&self) -> bool {
+        false
+    }
+
     /// The namespace used for unqualified objects when this is not the current catalog.
     fn default_namespace(&self) -> Namespace {
         Namespace {
@@ -62,6 +67,18 @@ pub trait CatalogProvider: Send + Sync {
         &self,
         prefix: Option<&Namespace>,
     ) -> CatalogResult<Vec<DatabaseStatus>>;
+
+    /// Changes the comment, the location or the properties of a database.
+    async fn alter_database(
+        &self,
+        _database: &Namespace,
+        _options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::NotSupported(format!(
+            "ALTER DATABASE for catalog {}",
+            self.get_name()
+        )))
+    }
 
     /// Drops a database in the catalog.
     async fn drop_database(

@@ -292,7 +292,7 @@ impl RemoteExecutionCodec {
                         base_config,
                         file_compression_type,
                         whole_text: text_source.whole_text(),
-                        line_sep: text_source.line_sep().map(|x| vec![x]),
+                        line_sep: text_source.line_sep().map(<[u8]>::to_vec),
                     })
                 } else if file_source.is::<BinarySource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -372,6 +372,21 @@ impl RemoteExecutionCodec {
                                 task: steered.task,
                             },
                         ),
+                    })
+                } else if let Some(rows_source) = file_source.downcast_ref::<TextRowsSource>() {
+                    let base_config = try_encode_message(serialize_file_scan_config(
+                        file_scan,
+                        self,
+                        proto_converter,
+                    )?)?;
+                    let reader = rows_source.reader();
+                    NodeKind::TextRows(r#gen::TextRowsExecNode {
+                        base_config,
+                        file_compression_type: self
+                            .try_encode_file_compression_type(file_scan.file_compression_type)?,
+                        options: text_file_options(reader.options()),
+                        session_timezone: reader.session_timezone().to_string(),
+                        format: reader.format().to_string(),
                     })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -479,18 +494,19 @@ impl RemoteExecutionCodec {
                     datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())
                         .map_err(|e| plan_datafusion_err!("failed to encode text sink: {e}"))?,
                 )?;
-                let writer_options = sink.writer_options();
+                let writer = sink.writer();
                 let compression_type_variant =
-                    self.try_encode_compression_type_variant(writer_options.compression)?;
-                let line_sep = vec![writer_options.line_sep];
+                    self.try_encode_compression_type_variant(sink.compression())?;
                 let schema = try_encode_schema(data_sink.schema().as_ref())?;
                 NodeKind::TextSink(r#gen::TextSinkExecNode {
                     input,
                     base_config,
                     schema,
-                    line_sep,
                     compression_type_variant,
                     sort_order,
+                    format: writer.format().to_string(),
+                    options: text_file_options(writer.options()),
+                    session_timezone: writer.session_timezone().to_string(),
                 })
             } else {
                 return plan_err!("unsupported data sink node: {data_sink:?}");
@@ -518,6 +534,21 @@ impl RemoteExecutionCodec {
                 input,
                 column_name: monotonic_id.column_name().to_string(),
                 schema,
+            })
+        } else if let Some(rows) = node.downcast_ref::<TextRowsExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                rows.input().clone(),
+            )?;
+            let reader = rows.reader();
+            NodeKind::TextColumnRows(r#gen::TextColumnRowsExecNode {
+                input,
+                options: text_file_options(reader.options()),
+                session_timezone: reader.session_timezone().to_string(),
+                format: reader.format().to_string(),
+                text_schema: try_encode_schema(rows.text_schema())?,
+                schema: try_encode_schema(rows.schema().as_ref())?,
             })
         } else if let Some(spark_partition_id) = node.downcast_ref::<SparkPartitionIdExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -620,6 +651,8 @@ impl RemoteExecutionCodec {
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
                 remove_dangling_deletes: iceberg_commit_exec.remove_dangling_deletes(),
                 snapshot_id: iceberg_commit_exec.snapshot_id(),
+                branch_json: self
+                    .try_encode_json(iceberg_commit_exec.branch(), "Iceberg commit branch")?,
                 expected_table_uuid: iceberg_commit_exec
                     .expected_table_uuid()
                     .map(|uuid| uuid.to_string()),
@@ -768,11 +801,6 @@ impl RemoteExecutionCodec {
                 input,
                 input_plan,
             })
-        } else if let Some(file_delete_exec) = node.downcast_ref::<FileDeleteExec>() {
-            NodeKind::FileDelete(r#gen::FileDeleteExecNode {
-                object_store_url: file_delete_exec.object_store_url().as_str().to_string(),
-                path: file_delete_exec.path().to_string(),
-            })
         } else if let Some(barrier_exec) = node.downcast_ref::<BarrierExec>() {
             let preconditions = barrier_exec
                 .preconditions()
@@ -799,4 +827,14 @@ impl RemoteExecutionCodec {
         node.encode(buf)
             .map_err(|e| plan_datafusion_err!("failed to encode plan: {e}"))
     }
+}
+
+fn text_file_options(options: &[(String, String)]) -> Vec<r#gen::TextFileOption> {
+    options
+        .iter()
+        .map(|(name, value)| r#gen::TextFileOption {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        .collect()
 }

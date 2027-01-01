@@ -148,8 +148,6 @@ impl SparkRuntimeConfig {
     /// Sets every pair of `kv`, or none of them when one cannot be set: a read-only or removed
     /// key, or a value that Lakeserve cannot read for its key, fails the whole set.
     pub(crate) fn set_all(&mut self, kv: Vec<(String, String)>) -> SparkResult<()> {
-        // TODO: Investigate how spark.wap.branch and spark.wap.id should reach
-        // Iceberg write planning for validation at the format boundary.
         for (key, value) in &kv {
             check_not_capability(key)?;
             self.validate_removed_key(key, value)?;
@@ -218,11 +216,29 @@ pub(crate) const SPARK_VERSION: &str = "4.2.0";
 // We use `get_option` when extracting values from `SparkRuntimeConfig`
 // since not all configuration keys are in the Spark configuration table.
 
+/// Iceberg's settings of a session, each with the option of a read or write that it sets.
+const ICEBERG_SETTINGS: [(&str, &str); 8] = [
+    ("spark.wap.branch", "wap-branch"),
+    ("spark.wap.id", "wap-id"),
+    ("spark.sql.iceberg.distribution-mode", "distribution-mode"),
+    ("spark.sql.iceberg.compression-codec", "compression-codec"),
+    ("spark.sql.iceberg.compression-level", "compression-level"),
+    ("spark.sql.iceberg.merge-schema", "merge-schema"),
+    ("spark.sql.iceberg.shred-variants", "shred-variants"),
+    (
+        "spark.sql.iceberg.variant-inference-buffer-size",
+        "variant-inference-buffer-size",
+    ),
+];
+
+/// The settings that start with this are options that start with `snapshot-property.`.
+const ICEBERG_SNAPSHOT_PROPERTY: &str = "spark.sql.iceberg.snapshot-property.";
+
 /// Lakeserve's session option to answer as Spark does where a faster algorithm would differ.
 pub const EXACT_SPARK_COMPATIBILITY: &str = "spark.lakeserve.sql.exactSparkCompatibility";
 
 /// The Spark settings that Lakeserve reads as booleans, with [`parse_bool`].
-const BOOLEAN_KEYS: [&str; 11] = [
+const BOOLEAN_KEYS: [&str; 12] = [
     SparkConfigKey::SPARK_SQL_EXECUTION_ARROW_USE_LARGE_VAR_TYPES,
     SparkConfigKey::SPARK_SQL_ANSI_ENABLED,
     SparkConfigKey::SPARK_SQL_LEGACY_TYPE_COERCION_DATETIME_TO_STRING_ENABLED,
@@ -232,6 +248,7 @@ const BOOLEAN_KEYS: [&str; 11] = [
     SparkConfigKey::SPARK_SQL_GROUP_BY_ORDINAL,
     SparkConfigKey::SPARK_SQL_ORDER_BY_ORDINAL,
     SparkConfigKey::SPARK_SQL_CASE_SENSITIVE,
+    SparkConfigKey::SPARK_SQL_SOURCES_PARTITION_COLUMN_TYPE_INFERENCE_ENABLED,
     SparkConfigKey::SPARK_SQL_LEGACY_ALLOW_PARAMETERLESS_COUNT,
     SparkConfigKey::SPARK_SQL_LEGACY_SIZE_OF_NULL,
 ];
@@ -257,7 +274,8 @@ pub(crate) fn check_value(key: &str, value: &str) -> SparkResult<()> {
         SparkConfigKey::SPARK_SQL_MAP_KEY_DEDUP_POLICY => {
             parse_map_key_dedup_policy(key, value)?;
         }
-        SparkConfigKey::SPARK_SQL_PIVOT_MAX_VALUES => {
+        SparkConfigKey::SPARK_SQL_PIVOT_MAX_VALUES
+        | SparkConfigKey::SPARK_SQL_TRANSPOSE_MAX_VALUES => {
             parse_count(key, value)?;
         }
         SparkConfigKey::SPARK_SQL_CTE_RECURSION_LEVEL_LIMIT
@@ -456,6 +474,21 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             output.dynamic_partition_overwrite = value;
         }
 
+        let mut iceberg_options: Vec<_> = ICEBERG_SETTINGS
+            .iter()
+            .filter_map(|(key, option)| {
+                let value = config.get_option(key).filter(|value| !value.is_empty())?;
+                Some((option.to_string(), value.to_string()))
+            })
+            .chain(config.config.iter().filter_map(|(key, value)| {
+                let property = key.strip_prefix(ICEBERG_SNAPSHOT_PROPERTY)?;
+                Some((format!("snapshot-property.{property}"), value.clone()))
+            }))
+            .collect();
+        // The settings have no order, and equal plans need equal options.
+        iceberg_options.sort_unstable();
+        output.iceberg_options = iceberg_options;
+
         if let Some(value) = read(config, EXACT_SPARK_COMPATIBILITY, parse_bool) {
             output.exact_spark_compatibility = value;
         }
@@ -500,6 +533,13 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
         if let Some(value) = read(config, SparkConfigKey::SPARK_SQL_CASE_SENSITIVE, parse_bool) {
             output.case_sensitive = value;
         }
+        if let Some(value) = read(
+            config,
+            SparkConfigKey::SPARK_SQL_SOURCES_PARTITION_COLUMN_TYPE_INFERENCE_ENABLED,
+            parse_bool,
+        ) {
+            output.infer_partition_types = value;
+        }
 
         if let Some(value) = read(
             config,
@@ -507,6 +547,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             parse_count,
         ) {
             output.pivot_max_values = value;
+        }
+
+        if let Some(value) = read(
+            config,
+            SparkConfigKey::SPARK_SQL_TRANSPOSE_MAX_VALUES,
+            parse_count,
+        ) {
+            output.transpose_max_values = value;
         }
 
         if let Some(value) = read(
@@ -700,6 +748,32 @@ mod tests {
         let default = PlanConfig::new()?;
         assert_eq!(plan.ansi_mode, default.ansi_mode);
         assert_eq!(plan.map_key_dedup_policy, default.map_key_dedup_policy);
+        Ok(())
+    }
+
+    #[test]
+    fn iceberg_settings_are_options_of_its_reads_and_writes() -> SparkResult<()> {
+        let mut config = SparkRuntimeConfig::try_new()?;
+        assert!(PlanConfig::try_from(&config)?.iceberg_options.is_empty());
+        set(&mut config, "spark.wap.branch", "audit")?;
+        set(&mut config, "spark.wap.id", "")?;
+        assert_eq!(
+            PlanConfig::try_from(&config)?.iceberg_options,
+            [("wap-branch".to_string(), "audit".to_string())]
+        );
+        config.unset("spark.wap.branch")?;
+        set(&mut config, "spark.sql.iceberg.snapshot-property.job", "7")?;
+        set(&mut config, "spark.sql.iceberg.compression-codec", "gzip")?;
+        assert_eq!(
+            PlanConfig::try_from(&config)?.iceberg_options,
+            [
+                ("compression-codec".to_string(), "gzip".to_string()),
+                ("snapshot-property.job".to_string(), "7".to_string()),
+            ]
+        );
+        config.unset("spark.sql.iceberg.snapshot-property.job")?;
+        config.unset("spark.sql.iceberg.compression-codec")?;
+        assert!(PlanConfig::try_from(&config)?.iceberg_options.is_empty());
         Ok(())
     }
 }

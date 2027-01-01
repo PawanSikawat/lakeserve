@@ -155,6 +155,22 @@ impl IcebergProcedureType {
                 snapshot_change_output(true),
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::CherrypickSnapshot => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("snapshot_id", long),
+                ],
+                picked_snapshot_output(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::PublishChanges => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("wap_id", string),
+                ],
+                picked_snapshot_output(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::FastForward => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -167,6 +183,24 @@ impl IcebergProcedureType {
                     LakeProcedureField::new("updated_ref", long, false),
                 ],
                 LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::CreateChangelogView => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("changelog_view", string),
+                    LakeProcedureParameter::optional("options", LakeProcedureDataType::StringMap),
+                    LakeProcedureParameter::optional(
+                        "compute_updates",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "identifier_columns",
+                        LakeProcedureDataType::Utf8List,
+                    ),
+                    LakeProcedureParameter::optional("net_changes", LakeProcedureDataType::Boolean),
+                ],
+                vec![LakeProcedureField::new("changelog_view", string, false)],
+                LakeProcedureAccess::MetadataRead,
             ),
             Self::ComputeTableStats => (
                 vec![
@@ -220,6 +254,54 @@ impl IcebergProcedureType {
                     LakeProcedureField::new("failed_data_files_count", int, false),
                     LakeProcedureField::new("removed_delete_files_count", int, false),
                 ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::RewriteManifests => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("use_caching", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional("spec_id", int),
+                    LakeProcedureParameter::optional("sort_by", LakeProcedureDataType::Utf8List),
+                ],
+                ["rewritten_manifests_count", "added_manifests_count"]
+                    .into_iter()
+                    .map(|name| LakeProcedureField::new(name, int, false))
+                    .collect(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::AddFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("source_table", string),
+                    LakeProcedureParameter::optional(
+                        "partition_filter",
+                        LakeProcedureDataType::StringMap,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "check_duplicate_files",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional("parallelism", int),
+                ],
+                vec![
+                    LakeProcedureField::new("added_files_count", long, false),
+                    LakeProcedureField::new("changed_partition_count", long, true),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::RegisterTable => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("metadata_file", string),
+                ],
+                [
+                    "current_snapshot_id",
+                    "total_records_count",
+                    "total_data_files_count",
+                ]
+                .into_iter()
+                .map(|name| LakeProcedureField::new(name, long, true))
+                .collect(),
                 LakeProcedureAccess::MetadataCommit,
             ),
             Self::RemoveOrphanFiles => (
@@ -287,17 +369,18 @@ impl IcebergProcedureType {
             parameters,
             output,
             access,
-            target: LakeProcedureTarget::table("table"),
+            target: match self {
+                // Its table does not exist yet.
+                Self::RegisterTable => LakeProcedureTarget::Catalog,
+                _ => LakeProcedureTarget::table("table"),
+            },
         })
     }
 
     /// Whether the procedure is table maintenance that Lakeserve leaves to Spark or the catalog's
     /// table optimizers.
     const fn maintains_tables(self) -> bool {
-        matches!(
-            self,
-            Self::RewriteManifests | Self::RewritePositionDeleteFiles
-        )
+        matches!(self, Self::RewritePositionDeleteFiles)
     }
 
     pub(super) fn unsupported_reason(self) -> String {
@@ -324,4 +407,11 @@ fn snapshot_change_output(previous_nullable: bool) -> Vec<LakeProcedureField> {
         ),
         LakeProcedureField::new("current_snapshot_id", LakeProcedureDataType::Int64, false),
     ]
+}
+
+fn picked_snapshot_output() -> Vec<LakeProcedureField> {
+    ["source_snapshot_id", "current_snapshot_id"]
+        .into_iter()
+        .map(|name| LakeProcedureField::new(name, LakeProcedureDataType::Int64, false))
+        .collect()
 }

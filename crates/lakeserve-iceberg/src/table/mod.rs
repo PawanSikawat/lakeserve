@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod changes;
 pub(crate) mod files;
 pub mod metadata_loader;
 
@@ -29,8 +30,10 @@ use crate::cache::IcebergMetadataCache;
 use crate::datasource::scan::IcebergScan;
 use crate::equality_index::{INDEXED_TARGET_FILE_SIZE, IndexConfig};
 use crate::io::StoreContext;
+use crate::operations::CommitBranch;
 use crate::operations::purge::is_not_found;
 use crate::options::r#gen::IcebergReadOptions;
+use crate::properties::write_audit_publish;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{PartitionSpec, Schema, Snapshot, TableMetadata};
 use crate::utils::external_error;
@@ -206,13 +209,19 @@ impl Table {
     pub fn new_scan(&self, options: &IcebergReadOptions) -> Result<IcebergScan> {
         let specs = self.metadata.partition_specs.clone();
         let mut read_scan = match self.select_snapshot(options)? {
-            Some((schema, snapshot)) => IcebergScan::new(
-                self.table_url.to_string(),
-                schema,
-                snapshot,
-                specs,
-                self.metadata.default_spec_id,
-            )?,
+            Some((schema, snapshot)) => {
+                let appends = (options.start_snapshot_id)
+                    .map(|start| changes::appends_after(&self.metadata, start, &snapshot))
+                    .transpose()?;
+                IcebergScan::new(
+                    self.table_url.to_string(),
+                    schema,
+                    snapshot,
+                    specs,
+                    self.metadata.default_spec_id,
+                )?
+                .with_changes(appends)
+            }
             None => {
                 let schema = self.metadata.current_schema().cloned().ok_or_else(|| {
                     DataFusionError::Plan("No current schema found in table metadata".to_string())
@@ -260,6 +269,27 @@ impl Table {
         )
     }
 
+    /// `options` with the session's write-audit-publish branch as the one to read, if the table
+    /// takes part, has the branch, and `options` do not say what to read.
+    pub(crate) fn audited(&self, mut options: IcebergReadOptions) -> IcebergReadOptions {
+        if let Some(branch) = options.wap_branch.take()
+            && write_audit_publish(&self.metadata.properties)
+            && self.metadata.refs.contains_key(&branch)
+            && !names_snapshot(&options)
+        {
+            options.use_ref = Some(branch);
+        }
+        options
+    }
+
+    /// Makes the head of `branch` the current snapshot of the table as the caller sees it.
+    pub(crate) fn read_through(&mut self, branch: &CommitBranch) -> Result<()> {
+        if let Cow::Owned(metadata) = branch.view(&self.metadata)? {
+            self.metadata = Arc::new(metadata);
+        }
+        Ok(())
+    }
+
     fn select_snapshot(&self, options: &IcebergReadOptions) -> Result<Option<(Schema, Snapshot)>> {
         let (chosen_snapshot, use_snapshot_schema) = if let Some(id) = options.snapshot_id {
             (
@@ -273,6 +303,10 @@ impl Table {
                     })?,
                 true,
             )
+        } else if let Some(id) = options.end_snapshot_id {
+            let snapshot = (self.metadata.snapshots.iter()).find(|s| s.snapshot_id() == id);
+            let missing = || DataFusionError::Plan(format!("Cannot find the end snapshot: {id}"));
+            (snapshot.cloned().ok_or_else(missing)?, false)
         } else if let Some(ref_name) = options.use_ref.as_deref() {
             let (sid, use_snapshot_schema) = if ref_name == MAIN_BRANCH {
                 (
@@ -436,12 +470,20 @@ fn names_snapshot(options: &IcebergReadOptions) -> bool {
         use_ref,
         timestamp_as_of,
         as_of_timestamp,
+        start_snapshot_id,
+        end_snapshot_id,
+        // Only a read of changes has these.
+        start_timestamp: _,
+        end_timestamp: _,
         metadata_as_data_read: _,
+        wap_branch: _,
     } = options;
     snapshot_id.is_some()
         || use_ref.is_some()
         || timestamp_as_of.is_some()
         || as_of_timestamp.is_some()
+        || start_snapshot_id.is_some()
+        || end_snapshot_id.is_some()
 }
 
 #[cfg(test)]
@@ -556,6 +598,11 @@ mod tests {
             timestamp_as_of: None,
             metadata_as_data_read: false,
             as_of_timestamp: None,
+            start_snapshot_id: None,
+            end_snapshot_id: None,
+            start_timestamp: None,
+            end_timestamp: None,
+            wap_branch: None,
         };
         let current = read(None);
         let first = load(&cache, "file:///t/")

@@ -3,8 +3,9 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, TableSchemaVersion};
+use lakeserve_source::datasource::{OptionLayer, ReadSettings};
 
-use crate::config::PlanConfig;
+use crate::config::{DefaultTimestampType, PlanConfig};
 
 mod command;
 mod constraint;
@@ -22,7 +23,7 @@ mod tree;
 
 pub(crate) use expression::{
     Unified, Widening, cast_implicitly, coerce_comparison_predicate, common_type, unify,
-    with_units_of,
+    with_units_of, with_units_of_value,
 };
 
 /// The target of an upload, as resolved before reading its body.
@@ -48,6 +49,28 @@ impl<'a> PlanResolver<'a> {
             config,
             buffered_target: None,
         }
+    }
+
+    fn read_settings(&self) -> ReadSettings {
+        ReadSettings {
+            case_sensitive: self.config.case_sensitive,
+            infer_partition_types: self.config.infer_partition_types,
+            infer_timestamp_ntz: matches!(
+                self.config.default_timestamp_type,
+                DefaultTimestampType::TimestampNtz
+            ),
+        }
+    }
+
+    /// The options that the session gives every read and write of a table of `format`. They go before
+    /// those of the statement, which replace them.
+    fn session_options(&self, format: &str) -> Option<OptionLayer> {
+        let items = &self.config.iceberg_options;
+        (format.eq_ignore_ascii_case("iceberg") && !items.is_empty()).then(|| {
+            OptionLayer::OptionList {
+                items: items.clone(),
+            }
+        })
     }
 
     pub fn with_buffered_target(mut self, version: TableSchemaVersion) -> Self {

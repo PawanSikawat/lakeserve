@@ -13,11 +13,11 @@ use lakeserve_sql_parser::ast::query::{
     LateralViewClause, LimitClause, LimitValue, NamedExpr, NamedExprList, NamedQuery, NamedWindow,
     OffsetClause, OrderByClause, PipeAssignment, PipeGroupByClause, PipeModifiers, PipeOperator,
     PivotClause, Query, QueryBody, QueryFromFirst, QueryModifier, QuerySelect, QueryTerm,
-    QueryTransform, SelectClause, SetOperator, SetQuantifier, SortByClause, TableFactor,
-    TableFunction, TableJoin, TableModifier, TableSampleClause, TableSampleKind, TableSampleMethod,
-    TableSampleRepeatable, TableWithJoins, TemporalClause, UnpivotClause, UnpivotColumnSet,
-    UnpivotColumns, UnpivotNulls, ValuesClause, WatermarkClause, WhereClause, WindowClause,
-    WithClause,
+    QueryTransform, SelectClause, SetOperator, SetQuantifier, SortByClause, TableExtension,
+    TableFactor, TableFunction, TableJoin, TableModifier, TableSampleClause, TableSampleKind,
+    TableSampleMethod, TableSampleRepeatable, TableWithJoins, TemporalClause, UnpivotClause,
+    UnpivotColumnSet, UnpivotColumns, UnpivotNulls, ValuesClause, WatermarkClause, WhereClause,
+    WindowClause, WithClause,
 };
 use lakeserve_sql_parser::ast::statement::RowFormat;
 use lakeserve_sql_parser::common::Sequence;
@@ -30,6 +30,7 @@ use crate::expression::{
     from_ast_object_name, from_ast_order_by, from_ast_window,
 };
 use crate::parse_checks::references_columns;
+use crate::statement::from_ast_table_options;
 use crate::value::from_ast_string;
 
 /// The table alias that Spark generates for an unaliased derived table.
@@ -530,6 +531,7 @@ fn is_hint_parameter(expr: &Expr) -> bool {
         Expr::Atom(_)
         | Expr::Field(..)
         | Expr::Subscript(..)
+        | Expr::VariantPath(..)
         | Expr::Cast(..)
         | Expr::Collate(..)
         | Expr::Wildcard(..) => true,
@@ -733,10 +735,7 @@ fn query_plan_with_pipe(
         PipeOperator::Unpivot(unpivot) => {
             query_plan_with_table_modifier(plan, TableModifier::Unpivot(*unpivot))?
         }
-        PipeOperator::Sample(sample) => spec::QueryPlan::new(spec::QueryNode::TableSample {
-            input: Box::new(plan),
-            sample: from_ast_table_sample(*sample)?,
-        }),
+        PipeOperator::Sample(sample) => query_plan_with_table_sample(plan, *sample)?,
         PipeOperator::Join(join) => query_plan_with_join(plan, *join)?,
         PipeOperator::SetOperation(operator, quantifier, right) => {
             let right = from_ast_query_term(*right)?;
@@ -857,13 +856,11 @@ fn from_ast_table(
     let TableWithJoins {
         lateral,
         table,
-        joins,
+        extensions,
     } = table;
     if lateral.is_some() {
-        if !joins.is_empty() {
-            return Err(SqlError::unsupported("lateral table with join"));
-        }
-        match &table {
+        let count = extensions.len();
+        let plan = below(count, || match &table {
             TableFactor::TableFunction { .. } => {
                 query_plan_with_lateral_table_factor(input, table, false)
             }
@@ -873,9 +870,12 @@ fn from_ast_table(
             _ => Err(SqlError::invalid(
                 "expected function or subquery for lateral table factor",
             )),
-        }
+        })?;
+        extensions
+            .into_iter()
+            .try_fold(plan, query_plan_with_table_extension)
     } else {
-        query_plan_with_table_factor(input, table, joins)
+        query_plan_with_table_factor(input, table, extensions)
     }
 }
 
@@ -896,12 +896,27 @@ pub fn from_ast_tables(tables: Vec<TableWithJoins>) -> SqlResult<spec::QueryPlan
 
 pub fn from_ast_table_factor_with_joins(
     table: TableFactor,
-    joins: Vec<TableJoin>,
+    extensions: Vec<TableExtension>,
 ) -> SqlResult<spec::QueryPlan> {
-    below(joins.len(), || {
+    below(extensions.len(), || {
         let plan = from_ast_table_factor(table)?;
-        joins.into_iter().try_fold(plan, query_plan_with_join)
+        extensions
+            .into_iter()
+            .try_fold(plan, query_plan_with_table_extension)
     })
+}
+
+fn query_plan_with_table_extension(
+    plan: spec::QueryPlan,
+    extension: TableExtension,
+) -> SqlResult<spec::QueryPlan> {
+    match extension {
+        TableExtension::Join(join) => query_plan_with_join(plan, *join),
+        TableExtension::Modifier(modifier, alias) => {
+            let plan = query_plan_with_table_modifier(plan, *modifier)?;
+            query_plan_with_table_alias(plan, alias)
+        }
+    }
 }
 
 fn from_ast_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan> {
@@ -921,21 +936,31 @@ fn from_ast_nested_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan
         TableFactor::Name {
             name,
             temporal,
+            options,
             sample,
             modifiers,
             alias,
         } => {
             let temporal = temporal.map(|t| from_ast_temporal(*t)).transpose()?;
             let sample = sample.map(|s| from_ast_table_sample(*s)).transpose()?;
+            let (sample, rows) = match sample {
+                Some(TableSampling::Fraction(sample)) => (Some(sample), None),
+                Some(TableSampling::Rows(rows)) => (None, Some(rows)),
+                None => (None, None),
+            };
             let plan = spec::QueryPlan::new(spec::QueryNode::Read {
                 is_streaming: false,
                 read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
                     name: from_ast_object_name(name)?,
                     temporal,
                     sample,
-                    options: Default::default(),
+                    options: from_ast_table_options(options)?,
                 })),
             });
+            let plan = match rows {
+                Some(rows) => query_plan_with_row_sample(plan, rows),
+                None => plan,
+            };
             let plan = query_plan_with_table_modifiers(plan, modifiers)?;
             query_plan_with_table_alias(plan, alias)
         }
@@ -949,11 +974,7 @@ fn from_ast_nested_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan
         } => {
             let plan = from_ast_query(query)?;
             let plan = if let Some(sample) = sample {
-                let sample = from_ast_table_sample(*sample)?;
-                spec::QueryPlan::new(spec::QueryNode::TableSample {
-                    input: Box::new(plan),
-                    sample,
-                })
+                query_plan_with_table_sample(plan, *sample)?
             } else {
                 plan
             };
@@ -1095,7 +1116,37 @@ fn literal_percent(value: &Expr) -> Option<f64> {
     }
 }
 
-fn from_ast_table_sample(sample: TableSampleClause) -> SqlResult<spec::TableSample> {
+/// What `TABLESAMPLE` keeps of a table.
+enum TableSampling {
+    /// A fraction of the rows, or of the files.
+    Fraction(spec::TableSample),
+    /// `TABLESAMPLE (n ROWS)`: the first `n` rows, whichever they are.
+    Rows(spec::Expr),
+}
+
+fn query_plan_with_table_sample(
+    plan: spec::QueryPlan,
+    sample: TableSampleClause,
+) -> SqlResult<spec::QueryPlan> {
+    Ok(match from_ast_table_sample(sample)? {
+        TableSampling::Fraction(sample) => spec::QueryPlan::new(spec::QueryNode::TableSample {
+            input: Box::new(plan),
+            sample,
+        }),
+        TableSampling::Rows(rows) => query_plan_with_row_sample(plan, rows),
+    })
+}
+
+/// Spark plans a sample of a number of rows as a limit too.
+fn query_plan_with_row_sample(plan: spec::QueryPlan, rows: spec::Expr) -> spec::QueryPlan {
+    spec::QueryPlan::new(spec::QueryNode::Limit {
+        input: Box::new(plan),
+        skip: None,
+        limit: Some(rows),
+    })
+}
+
+fn from_ast_table_sample(sample: TableSampleClause) -> SqlResult<TableSampling> {
     let TableSampleClause {
         sample: _,
         kind,
@@ -1135,12 +1186,12 @@ fn from_ast_table_sample(sample: TableSampleClause) -> SqlResult<spec::TableSamp
                 }
             }
             spec::TableSampleMethod::Percent {
-                value: from_ast_expression(value)?,
+                value: Box::new(from_ast_expression(value)?),
             }
         }
-        TableSampleMethod::Rows { value, rows: _ } => spec::TableSampleMethod::Rows {
-            value: from_ast_expression(value)?,
-        },
+        TableSampleMethod::Rows { value, rows: _ } => {
+            return Ok(TableSampling::Rows(from_ast_expression(value)?));
+        }
         TableSampleMethod::Buckets {
             bucket: _,
             numerator,
@@ -1170,11 +1221,11 @@ fn from_ast_table_sample(sample: TableSampleClause) -> SqlResult<spec::TableSamp
         } = x;
         value
     });
-    Ok(spec::TableSample {
+    Ok(TableSampling::Fraction(spec::TableSample {
         method,
         seed,
         system,
-    })
+    }))
 }
 
 fn from_ast_column_name(name: ObjectName) -> SqlResult<spec::Expr> {
@@ -1523,9 +1574,9 @@ fn query_plan_with_table_alias(
 fn query_plan_with_table_factor(
     left: Option<spec::QueryPlan>,
     table: TableFactor,
-    joins: Vec<TableJoin>,
+    extensions: Vec<TableExtension>,
 ) -> SqlResult<spec::QueryPlan> {
-    let right = from_ast_table_factor_with_joins(table, joins)?;
+    let right = from_ast_table_factor_with_joins(table, extensions)?;
     match left {
         Some(left) => Ok(spec::QueryPlan::new(spec::QueryNode::Join(spec::Join {
             left: Box::new(left),

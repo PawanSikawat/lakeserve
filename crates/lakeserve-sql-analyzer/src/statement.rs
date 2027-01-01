@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::iter::once;
 
 use either::Either;
@@ -8,27 +9,32 @@ use lakeserve_common::utils::datetime::{
     MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_SECOND,
     get_system_timezone,
 };
-use lakeserve_sql_parser::ast::expression::{BooleanLiteral, Expr, IntervalExpr, OrderDirection};
+use lakeserve_sql_parser::ast::expression::{
+    AtomExpr, BooleanLiteral, Expr, IntervalExpr, OrderDirection,
+};
 use lakeserve_sql_parser::ast::identifier::{Ident, ObjectName};
 use lakeserve_sql_parser::ast::keywords::{By, Cascade, Exists, If, Into, Name, Not, Overwrite};
 use lakeserve_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use lakeserve_sql_parser::ast::operator::{Minus, Plus};
-use lakeserve_sql_parser::ast::query::{IdentList, Query, QueryBody, QueryTerm, WhereClause};
+use lakeserve_sql_parser::ast::query::{
+    IdentList, NamedExpr, Query, QueryBody, QueryTerm, TableOptionsClause, WhereClause,
+};
+use lakeserve_sql_parser::ast::source::SourceQuery;
 use lakeserve_sql_parser::ast::statement::{
-    AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
-    AsQueryClause, Assignment, AssignmentList, ColumnAlteration, ColumnAlterationList,
-    ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList, ColumnDefinitionOption,
-    ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue, CreateDatabaseClause,
-    CreateTableClause, CreateViewClause, CreateViewDefinition, DeleteTableAlias,
-    DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertBranch,
+    AlterColumnOperation, AlterDatabaseOperation, AlterTableOperation, AlterViewOperation,
+    AnalyzeTableModifier, AsQueryClause, Assignment, AssignmentList, ColumnAlteration,
+    ColumnAlterationList, ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList,
+    ColumnDefinitionOption, ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue,
+    CreateDatabaseClause, CreateTableClause, CreateViewClause, CreateViewDefinition,
+    DeleteTableAlias, DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertBranch,
     InsertDirectoryDestination, MergeMatchClause, MergeMatchedAction,
     MergeNotMatchedBySourceAction, MergeNotMatchedByTargetAction, MergeSource, PartitionByItem,
     PartitionByList, PartitionClause, PartitionValue, PartitionValueList, PropertyKey,
     PropertyKeyList, PropertyKeyValue, PropertyList, PropertyValue, RowFormat,
-    RowFormatDelimitedClause, SetClause, SetPropertyKeyValue, ShowFunctionScope,
-    ShowFunctionsClause, ShowFunctionsPattern, SortColumn, SortColumnClause, SortColumnList,
-    Statement, TableColumnIdentityOption, TableColumnIdentityOptions, TimeZoneValue,
-    UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
+    RowFormatDelimitedClause, SetClause, SetPropertyKeyValue, SetVariablesClause,
+    ShowFunctionScope, ShowFunctionsClause, ShowFunctionsPattern, SortColumn, SortColumnClause,
+    SortColumnList, Statement, TableColumnIdentityOption, TableColumnIdentityOptions,
+    TimeZoneValue, UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
 };
 use lakeserve_sql_parser::tree::TreeText;
 
@@ -43,7 +49,7 @@ use crate::expression::{
 };
 use crate::literal::interval::{IntervalValue, from_ast_signed_interval, multi_unit_interval_days};
 use crate::literal::utils::Signed;
-use crate::query::{from_ast_query, from_ast_with_clause};
+use crate::query::{from_ast_named_expression, from_ast_query, from_ast_with_clause};
 use crate::value::from_ast_string;
 
 fn from_ast_show_function_scope(scope: Option<ShowFunctionScope>) -> (bool, bool) {
@@ -116,6 +122,7 @@ fn from_ast_describe_function_name(name: DescribeFunctionName) -> SqlResult<spec
 struct InsertTarget {
     into_or_overwrite: Either<Into, Overwrite>,
     name: ObjectName,
+    options: Option<Box<TableOptionsClause>>,
     partition: Option<PartitionClause>,
     if_not_exists: Option<(If, Not, Exists)>,
     columns: Option<Either<(By, Name), IdentList>>,
@@ -125,6 +132,7 @@ fn from_ast_insert(target: InsertTarget, query: spec::QueryPlan) -> SqlResult<sp
     let InsertTarget {
         into_or_overwrite,
         name,
+        options,
         partition,
         if_not_exists,
         columns,
@@ -167,6 +175,7 @@ fn from_ast_insert(target: InsertTarget, query: spec::QueryPlan) -> SqlResult<sp
         mode,
         partition,
         if_not_exists: if_not_exists.is_some(),
+        options: from_ast_table_options(options)?,
     })
 }
 
@@ -177,6 +186,7 @@ fn from_ast_insert_branch(query: &Query, insert: InsertBranch) -> SqlResult<spec
         into_or_overwrite,
         table: _,
         name,
+        options,
         partition,
         if_not_exists,
         columns,
@@ -186,6 +196,7 @@ fn from_ast_insert_branch(query: &Query, insert: InsertBranch) -> SqlResult<spec
     let target = InsertTarget {
         into_or_overwrite,
         name,
+        options,
         partition,
         if_not_exists,
         columns,
@@ -305,7 +316,35 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
-        Statement::AlterDatabase { .. } => Err(SqlError::todo("ALTER DATABASE")),
+        Statement::AlterDatabase {
+            alter: _,
+            database: _,
+            name,
+            operation,
+        } => {
+            let operation = match operation {
+                AlterDatabaseOperation::SetProperties(_, _, properties) => {
+                    spec::AlterDatabaseOperation::SetProperties {
+                        properties: from_ast_property_list(properties)?,
+                    }
+                }
+                AlterDatabaseOperation::UnsetProperties(_, _, _, keys) => {
+                    spec::AlterDatabaseOperation::UnsetProperties {
+                        keys: from_ast_property_key_list(keys)?,
+                    }
+                }
+                AlterDatabaseOperation::SetLocation(_, _, location) => {
+                    spec::AlterDatabaseOperation::SetLocation {
+                        location: from_ast_string(location)?,
+                    }
+                }
+            };
+            let node = spec::CommandNode::AlterDatabase {
+                database: from_ast_object_name(name)?,
+                operation,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::DropDatabase {
             drop: _,
             database: _,
@@ -335,6 +374,10 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 .map(|(_, pattern)| from_ast_string(pattern))
                 .transpose()?;
             let node = spec::CommandNode::ListDatabases { qualifier, pattern };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::ShowCurrentNamespace { .. } => {
+            let node = spec::CommandNode::ShowCurrentNamespace;
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::ShowCatalogs {
@@ -459,6 +502,42 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
         } => {
             let node = spec::CommandNode::RefreshTable {
                 table: from_ast_object_name(name)?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::RefreshByPath { refresh: _, path } => {
+            let node = spec::CommandNode::RefreshByPath {
+                path: from_ast_string(path)?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::AlterTable {
+            alter: _,
+            table: _,
+            name,
+            operation: AlterTableOperation::RecoverPartitions { .. },
+        } => {
+            let node = spec::CommandNode::RecoverPartitions {
+                table: from_ast_object_name(name)?,
+                statement: "ALTER TABLE RECOVER PARTITIONS".to_string(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        // Partitions are found in the directories of a table: there are none to add or drop.
+        Statement::RepairTable { name, .. } => {
+            let node = spec::CommandNode::RecoverPartitions {
+                table: from_ast_object_name(name)?,
+                statement: "MSCK REPAIR TABLE".to_string(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::ShowPartitions {
+            name, partition, ..
+        } => {
+            let partition = partition.map(from_ast_partition).transpose()?;
+            let node = spec::CommandNode::ShowPartitions {
+                table: from_ast_object_name(name)?,
+                partition: partition.unwrap_or_default(),
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -755,7 +834,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                     let columns = view_columns(columns)
                         .map(from_ast_view_columns)
                         .transpose()?;
-                    let query_text = query.text();
+                    let SourceQuery { query, source } = query;
                     let query = from_ast_query(query)?;
                     if let Some(temporary) = temporary {
                         spec::CommandNode::CreateTemporaryView {
@@ -774,7 +853,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                         spec::CommandNode::CreateView {
                             view: name,
                             definition: spec::ViewDefinition {
-                                definition: query_text,
+                                definition: source,
                                 input: Box::new(query),
                                 columns,
                                 if_not_exists: if_not_exists.is_some(),
@@ -1007,6 +1086,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             into: _,
             table: _,
             name,
+            options,
             by_name,
             replace: _,
             r#where,
@@ -1030,6 +1110,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 },
                 partition: vec![],
                 if_not_exists: false,
+                options: from_ast_table_options(options)?,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -1039,6 +1120,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             into_or_overwrite,
             table: _,
             name,
+            options,
             partition,
             if_not_exists,
             columns,
@@ -1047,6 +1129,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let target = InsertTarget {
                 into_or_overwrite,
                 name,
+                options,
                 partition,
                 if_not_exists,
                 columns,
@@ -1430,6 +1513,90 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let node = spec::CommandNode::ClearCache;
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
+        Statement::ExecuteImmediate {
+            execute: _,
+            immediate: _,
+            statement,
+            into,
+            using,
+        } => {
+            let arguments = using.map(|(_, x)| x.into_items().collect::<Vec<_>>());
+            let arguments = match arguments.unwrap_or_default() {
+                // The arguments can be in parentheses.
+                arguments
+                    if matches!(
+                        arguments.as_slice(),
+                        [NamedExpr {
+                            expr: Expr::Atom(AtomExpr::Tuple(..)),
+                            alias: None
+                        }]
+                    ) =>
+                {
+                    arguments
+                        .into_iter()
+                        .flat_map(|argument| match argument.expr {
+                            Expr::Atom(AtomExpr::Tuple(_, x, _)) => x.into_items().collect(),
+                            _ => vec![],
+                        })
+                        .collect()
+                }
+                arguments => arguments,
+            };
+            let node = spec::CommandNode::ExecuteImmediate {
+                statement: from_ast_expression(statement)?,
+                variables: into
+                    .map(|(_, names)| names.into_items().map(from_ast_object_name).collect())
+                    .transpose()?,
+                arguments: arguments
+                    .into_iter()
+                    .map(from_ast_named_expression)
+                    .collect::<SqlResult<_>>()?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::DeclareVariables {
+            declare: _,
+            or_replace,
+            variable: _,
+            names,
+            data_type,
+            default,
+        } => {
+            let node = spec::CommandNode::DeclareSessionVariables {
+                names: names
+                    .into_items()
+                    .map(from_ast_object_name)
+                    .collect::<SqlResult<_>>()?,
+                replace: or_replace.is_some(),
+                data_type: data_type.map(from_ast_data_type).transpose()?,
+                default: default
+                    .map(|(_, value)| from_ast_expression(value))
+                    .transpose()?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::SetVariables {
+            set: _,
+            variable: _,
+            values,
+        } => {
+            let (names, values) = from_ast_set_variables(values)?;
+            let node = spec::CommandNode::SetSessionVariables { names, values };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::DropVariable {
+            drop: _,
+            temporary: _,
+            variable: _,
+            if_exists,
+            name,
+        } => {
+            let node = spec::CommandNode::DropSessionVariable {
+                name: from_ast_object_name(name)?,
+                if_exists: if_exists.is_some(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::SetTimeZone { set: _, timezone } => {
             let node = spec::CommandNode::SetVariable {
                 variable: SESSION_TIME_ZONE_KEY.to_string(),
@@ -1438,14 +1605,13 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::SetProperty { set: _, property } => {
-            let Some(property) = property else {
-                return Err(SqlError::todo("list all properties"));
+            let node = match property.map(from_ast_set_property).transpose()? {
+                None => spec::CommandNode::ShowVariables { variable: None },
+                Some((variable, None)) => spec::CommandNode::ShowVariables {
+                    variable: Some(variable),
+                },
+                Some((variable, Some(value))) => spec::CommandNode::SetVariable { variable, value },
             };
-            let (variable, value) = from_ast_set_property(property)?;
-            let Some(value) = value else {
-                return Err(SqlError::todo("show property"));
-            };
-            let node = spec::CommandNode::SetVariable { variable, value };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::ResetProperty {
@@ -2579,16 +2745,38 @@ fn from_ast_property_list(properties: PropertyList) -> SqlResult<Vec<(String, St
         properties,
         right: _,
     } = properties;
-    properties
-        .into_items()
-        .map(|x| {
-            let (key, value) = from_ast_property(x)?;
-            let Some(value) = value else {
-                return Err(SqlError::invalid(format!("missing property value: {key}")));
-            };
-            Ok((key, value))
-        })
-        .collect::<SqlResult<Vec<_>>>()
+    let mut seen = HashSet::new();
+    let mut without_value = vec![];
+    let mut list = vec![];
+    for property in properties.into_items() {
+        let (key, value) = from_ast_property(property)?;
+        if !seen.insert(key.clone()) {
+            return Err(SqlError::invalid(format!(
+                "[DUPLICATE_KEY] Found duplicate keys `{key}`."
+            )));
+        }
+        match value {
+            Some(value) => list.push((key, value)),
+            None => without_value.push(key),
+        }
+    }
+    if !without_value.is_empty() {
+        return Err(SqlError::invalid(format!(
+            "Operation not allowed: Values must be specified for key(s): [{}].",
+            without_value.join(",")
+        )));
+    }
+    Ok(list)
+}
+
+/// The options that `WITH (...)` after the name of a table gives one read of it or insert into it.
+pub(crate) fn from_ast_table_options(
+    options: Option<Box<TableOptionsClause>>,
+) -> SqlResult<Vec<(String, String)>> {
+    match options {
+        Some(clause) => from_ast_property_list(clause.options),
+        None => Ok(vec![]),
+    }
 }
 
 fn from_ast_property_key_list(properties: PropertyKeyList) -> SqlResult<Vec<String>> {
@@ -2802,6 +2990,33 @@ fn from_ast_merge_optional_condition<T>(
             })
         })
         .transpose()
+}
+
+fn from_ast_set_variables(
+    values: SetVariablesClause,
+) -> SqlResult<(Vec<spec::ObjectName>, spec::SessionVariableValues)> {
+    match values {
+        SetVariablesClause::Query { names, query, .. } => {
+            let names = names
+                .into_items()
+                .map(from_ast_object_name)
+                .collect::<SqlResult<_>>()?;
+            let query = Box::new(from_ast_query(*query)?);
+            Ok((names, spec::SessionVariableValues::Query(query)))
+        }
+        SetVariablesClause::Assignments(assignments) => {
+            let (names, values) = assignments
+                .into_items()
+                .map(|Assignment { target, value, .. }| {
+                    let value = expr_with_default_column_values(from_ast_expression(value)?);
+                    Ok((from_ast_object_name(target)?, value))
+                })
+                .collect::<SqlResult<Vec<_>>>()?
+                .into_iter()
+                .unzip();
+            Ok((names, spec::SessionVariableValues::Expressions(values)))
+        }
+    }
 }
 
 fn from_ast_merge_assignment_list(
@@ -3194,7 +3409,37 @@ fn from_ast_reference_duration(
 }
 
 fn from_ast_alter_view_operation(
-    _operation: AlterViewOperation,
+    operation: AlterViewOperation,
 ) -> SqlResult<spec::AlterViewOperation> {
-    Ok(spec::AlterViewOperation::Unknown)
+    Ok(match operation {
+        AlterViewOperation::RenameView {
+            rename: _,
+            to: _,
+            name,
+        } => spec::AlterViewOperation::Rename {
+            name: from_ast_object_name(name)?,
+        },
+        AlterViewOperation::SetViewProperties {
+            set: _,
+            table_properties: _,
+            properties,
+        } => spec::AlterViewOperation::SetProperties {
+            properties: from_ast_property_list(properties)?,
+        },
+        // Spark ignores a key that is not set, with or without `IF EXISTS`.
+        AlterViewOperation::UnsetViewProperties {
+            unset: _,
+            table_properties: _,
+            if_exists: _,
+            properties,
+        } => spec::AlterViewOperation::UnsetProperties {
+            keys: from_ast_property_key_list(properties)?,
+        },
+        AlterViewOperation::Query(_, SourceQuery { query, source }) => {
+            spec::AlterViewOperation::Query {
+                definition: source,
+                input: Box::new(from_ast_query(query)?),
+            }
+        }
+    })
 }

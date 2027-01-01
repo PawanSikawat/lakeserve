@@ -13,20 +13,22 @@ use crate::ast::expression::{
     BooleanLiteral, Expr, FunctionArgumentList, IntervalExpr, OrderDirection,
 };
 use crate::ast::identifier::{Ident, ObjectName, table_ident};
+use crate::ast::keywords;
 use crate::ast::keywords::{
     Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
     Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collation, Collection, Column,
-    Columns, Comment, Compute, Constraint, Cost, Create, Data, Database, Databases, Dbproperties,
-    Default, Defined, Delete, Delimited, Desc, Describe, Directory, Distributed, Drop, Escaped,
-    Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First, For, Format,
-    Formatted, From, Function, Functions, Generated, Global, Identity, If, In, Increment, Index,
-    Indexes, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Limit,
-    Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Name, Namespace, Namespaces,
-    Noscan, Not, Null, On, Options, Or, Outputformat, Overwrite, Partition, Partitioned,
-    Partitions, Properties, Purge, Recover, Refresh, Rename, Replace, Reset, Restrict, Row, Schema,
-    Schemas, Serde, Serdeproperties, Set, Show, Sorted, Source, Start, Statistics, Stored, System,
-    Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate,
-    Type, Uncache, Unset, Update, Use, User, Using, Values, Verbose, Verify, View, Views, When,
+    Columns, Comment, Compute, Constraint, Cost, Create, Current, Data, Database, Databases,
+    Dbproperties, Declare, Default, Defined, Delete, Delimited, Desc, Describe, Directory,
+    Distributed, Drop, Escaped, Evolution, Execute, Exists, Explain, Extended, External, Fields,
+    Fileformat, First, For, Format, Formatted, From, Function, Functions, Generated, Global,
+    Identity, If, Immediate, In, Increment, Index, Indexes, Inpath, Inputformat, Insert, Interval,
+    Into, Is, Items, Keys, Lazy, Like, Limit, Lines, Load, Local, Location, Map, Matched,
+    Materialize, Merge, Msck, Name, Namespace, Namespaces, Noscan, Not, Null, On, Options, Or,
+    Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover,
+    Refresh, Rename, Repair, Replace, Reset, Restrict, Row, Schema, Schemas, Serde,
+    Serdeproperties, Set, Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables,
+    Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache,
+    Unset, Update, Use, User, Using, Values, Var, Variable, Verbose, Verify, View, Views, When,
     With, Zone,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
@@ -37,8 +39,10 @@ use crate::ast::operator::{
     RightParenthesis, Semicolon, Slash, Spaceship, Tilde, TripleGreaterThan, VerticalBar,
 };
 use crate::ast::query::{
-    AliasClause, FromFirstBody, IdentList, Query, QueryModifier, WhereClause, WithClause,
+    AliasClause, FromFirstBody, IdentList, NamedExpr, Query, QueryModifier, TableOptionsClause,
+    WhereClause, WithClause,
 };
+use crate::ast::source::SourceQuery;
 use crate::combinator::{boxed, compose, sequence, unit};
 use crate::common::Sequence;
 use crate::options::ParserOptions;
@@ -54,6 +58,8 @@ pub struct InsertBranch {
     pub into_or_overwrite: Either<Into, Overwrite>,
     pub table: Option<Table>,
     pub name: ObjectName,
+    #[parser(function = |_, o| boxed(unit(o)).or_not())]
+    pub options: Option<Box<TableOptionsClause>>,
     #[parser(function = |e, o| compose(e, o))]
     pub partition: Option<PartitionClause>,
     pub if_not_exists: Option<(If, Not, Exists)>,
@@ -134,6 +140,11 @@ pub enum Statement {
         from: Option<(Either<From, In>, ObjectName)>,
         like: Option<(Option<Like>, StringLiteral)>,
     },
+    ShowCurrentNamespace {
+        show: Show,
+        current: Current,
+        namespace: DatabaseKeyword,
+    },
     ShowCatalogs {
         show: Show,
         catalogs: Catalogs,
@@ -173,6 +184,17 @@ pub enum Statement {
         refresh: Refresh,
         table: Table,
         name: ObjectName,
+    },
+    RepairTable {
+        msck: Option<Msck>,
+        repair: Repair,
+        table: Table,
+        name: ObjectName,
+        action: Option<(RepairTableAction, Partitions)>,
+    },
+    RefreshByPath {
+        refresh: Refresh,
+        path: StringLiteral,
     },
     MaterializeIndex {
         alter: Alter,
@@ -246,6 +268,13 @@ pub enum Statement {
         tables: Tables,
         from: Option<(Either<From, In>, ObjectName)>,
         like: Option<(Option<Like>, StringLiteral)>,
+    },
+    ShowPartitions {
+        show: Show,
+        partitions: Partitions,
+        name: ObjectName,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        partition: Option<PartitionClause>,
     },
     ShowTableExtended {
         show: Show,
@@ -334,6 +363,8 @@ pub enum Statement {
         into: Into,
         table: Option<Table>,
         name: ObjectName,
+        #[parser(function = |_, o| boxed(unit(o)).or_not())]
+        options: Option<Box<TableOptionsClause>>,
         by_name: Option<(By, Name)>,
         replace: Replace,
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
@@ -348,6 +379,8 @@ pub enum Statement {
         into_or_overwrite: Either<Into, Overwrite>,
         table: Option<Table>,
         name: ObjectName,
+        #[parser(function = |_, o| boxed(unit(o)).or_not())]
+        options: Option<Box<TableOptionsClause>>,
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         partition: Option<PartitionClause>,
         if_not_exists: Option<(If, Not, Exists)>,
@@ -420,6 +453,43 @@ pub enum Statement {
         set: (Set, Time, Zone),
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         timezone: TimeZoneValue,
+    },
+    /// `EXECUTE IMMEDIATE statement [INTO a, b] [USING value [AS name], ...]`
+    ExecuteImmediate {
+        execute: Execute,
+        immediate: Immediate,
+        #[parser(function = |(_, _, e, _), _| e)]
+        statement: Expr,
+        into: Option<(Into, Sequence<ObjectName, Comma>)>,
+        #[parser(function = |(_, _, e, _), o| unit(o).then(
+            sequence(compose((e, unit(o)), o), unit(o))
+        ).or_not())]
+        using: Option<(Using, Sequence<NamedExpr, Comma>)>,
+    },
+    /// `DECLARE [OR REPLACE] [VARIABLE] a, b [type] [DEFAULT value]`
+    DeclareVariables {
+        declare: Declare,
+        or_replace: Option<(Or, Replace)>,
+        variable: Option<Either<Variable, Var>>,
+        names: Sequence<ObjectName, Comma>,
+        #[parser(function = |(_, _, _, d), o| compose(d, o))]
+        data_type: Option<DataType>,
+        #[parser(function = |(_, _, e, _), o| unit(o).then(e).or_not())]
+        default: Option<(Either<Default, Equals>, Expr)>,
+    },
+    // Before the properties, which can have a key named `VARIABLE`.
+    SetVariables {
+        set: Set,
+        variable: Either<Variable, Var>,
+        #[parser(function = |(_, q, e, _), o| compose((q, e), o))]
+        values: SetVariablesClause,
+    },
+    DropVariable {
+        drop: Drop,
+        temporary: Either<Temp, Temporary>,
+        variable: Either<Variable, Var>,
+        if_exists: Option<(If, Exists)>,
+        name: ObjectName,
     },
     SetProperty {
         set: Set,
@@ -551,6 +621,12 @@ pub enum PropertyValue {
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 pub enum AlterDatabaseOperation {
     SetProperties(Set, Either<Dbproperties, Properties>, PropertyList),
+    UnsetProperties(
+        Unset,
+        Either<Dbproperties, Properties>,
+        Option<(If, Exists)>,
+        PropertyKeyList,
+    ),
     SetLocation(Set, Location, StringLiteral),
 }
 
@@ -587,8 +663,8 @@ pub enum CreateViewDefinition {
         columns: Option<ViewColumnList>,
         clauses: Vec<CreateViewClause>,
         r#as: As,
-        #[parser(function = |(q, _), _| q)]
-        query: Query,
+        #[parser(function = |(q, _), o| compose(q, o))]
+        query: SourceQuery,
     },
     Using {
         temporary: TemporaryViewClause,
@@ -1148,7 +1224,10 @@ pub enum AlterViewOperation {
         if_exists: Option<(If, Exists)>,
         properties: PropertyKeyList,
     },
-    Query(#[parser(function = |(q, _), o| compose(q, o))] AsQueryClause),
+    Query(
+        Option<As>,
+        #[parser(function = |(q, _), o| compose(q, o))] SourceQuery,
+    ),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
@@ -1363,11 +1442,39 @@ pub struct Assignment {
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Query, Expr)")]
+pub enum SetVariablesClause {
+    /// `(a, b) = (SELECT ...)`
+    Query {
+        left: LeftParenthesis,
+        names: Sequence<ObjectName, Comma>,
+        right: RightParenthesis,
+        equals: Equals,
+        query_left: LeftParenthesis,
+        #[parser(function = |(q, _), _| boxed(q))]
+        query: Box<Query>,
+        query_right: RightParenthesis,
+    },
+    /// `a = 1, b = 2`
+    Assignments(
+        #[parser(function = |(_, e), o| sequence(compose(e, o), unit(o)))]
+        Sequence<Assignment, Comma>,
+    ),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 pub struct DeleteTableAlias {
     pub r#as: Option<As>,
     #[parser(function = |(), o| table_ident(o))]
     pub table: Ident,
     pub columns: Option<IdentList>,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum RepairTableAction {
+    Add(Add),
+    Drop(Drop),
+    Sync(keywords::Sync),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

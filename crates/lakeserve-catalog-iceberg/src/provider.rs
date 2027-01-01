@@ -26,10 +26,10 @@ use lakeserve_catalog::lakehouse::{
     plan_lakehouse_create_from_requirement,
 };
 use lakeserve_catalog::provider::{
-    AlterTableOptions, CatalogPartitionField, CatalogProvider, CreateDatabaseOptions,
-    CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
-    DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace, PartitionTransform,
-    TableCreationDefaults,
+    AlterDatabaseOptions, AlterTableOptions, CatalogPartitionField, CatalogProvider,
+    CreateDatabaseOptions, CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions,
+    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+    PartitionTransform, TableCreationDefaults,
 };
 use lakeserve_catalog::utils::{get_property, quote_name_if_needed, quote_namespace_if_needed};
 use lakeserve_common::utils::http::LAKESERVE_USER_AGENT;
@@ -1378,6 +1378,55 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .collect())
     }
 
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let of = |key: &str, value| HashMap::from([(key.to_string(), value)]);
+        let (updates, removals) = match options {
+            AlterDatabaseOptions::SetComment {
+                comment: Some(comment),
+            } => (of("comment", comment), vec![]),
+            AlterDatabaseOptions::SetComment { comment: None } => {
+                (HashMap::new(), vec!["comment".to_string()])
+            }
+            AlterDatabaseOptions::SetLocation { location } => (of("location", location), vec![]),
+            AlterDatabaseOptions::SetProperties { properties } => {
+                (properties.into_iter().collect(), vec![])
+            }
+            AlterDatabaseOptions::UnsetProperties { keys } => (HashMap::new(), keys),
+        };
+        let request = crate::r#gen::UpdateNamespacePropertiesRequest {
+            removals: (!removals.is_empty()).then_some(removals),
+            updates: (!updates.is_empty()).then_some(updates),
+        };
+        let catalog_config = self.resolved_catalog_config().await?;
+        let namespace = catalog_config.namespace_string(database)?;
+        let prefix = catalog_config.prefix();
+        let result = self
+            .with_publication_auth_retry(None, |client| {
+                let prefix = prefix.clone();
+                let namespace = namespace.clone();
+                let request = request.clone();
+                async move { client.update_properties(prefix, namespace, request).await }
+            })
+            .await?;
+        match result {
+            Ok(_) => Ok(()),
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Namespace,
+                    quote_namespace_if_needed(database),
+                ))
+            }
+            Err(e) => Err(CatalogError::External(format!(
+                "Failed to change the properties of namespace {}: {e}",
+                quote_namespace_if_needed(database)
+            ))),
+        }
+    }
+
     async fn drop_database(
         &self,
         database: &Namespace,
@@ -1399,9 +1448,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             {
                 Ok(_) => Ok(()),
                 Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
-                Err(e) => Err(CatalogError::External(format!(
-                    "Failed to drop namespace: {e}"
-                ))),
+                Err(e) => Err(match e.status() {
+                    Some(reqwest::StatusCode::NOT_FOUND) => CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(database),
+                    ),
+                    Some(reqwest::StatusCode::CONFLICT) => {
+                        CatalogError::SchemaNotEmpty(quote_namespace_if_needed(database))
+                    }
+                    _ => CatalogError::External(format!("Failed to drop namespace: {e}")),
+                }),
             }
         };
 

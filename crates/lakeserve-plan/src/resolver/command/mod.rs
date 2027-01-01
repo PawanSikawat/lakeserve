@@ -3,7 +3,9 @@ use std::sync::Arc;
 use async_recursion::async_recursion;
 use datafusion_expr::{Extension, LogicalPlan};
 use lakeserve_catalog::command::CatalogCommand;
-use lakeserve_catalog::provider::{AlterTableOptions, DropDatabaseOptions, DropTableOptions};
+use lakeserve_catalog::provider::{
+    AlterDatabaseOptions, AlterTableOptions, DropDatabaseOptions, DropTableOptions,
+};
 use lakeserve_common::spec;
 use lakeserve_source::lakesource::IndexOperation;
 
@@ -11,6 +13,7 @@ use crate::catalog::CatalogCommandNode;
 use crate::error::{PlanError, PlanResult};
 use crate::function::list_built_in_function_statuses;
 use crate::resolver::PlanResolver;
+use crate::resolver::command::session_variable::session_variable_name;
 use crate::resolver::state::PlanResolverState;
 
 mod analyze;
@@ -18,12 +21,15 @@ mod catalog;
 mod checkpoint;
 mod delete;
 mod describe;
+mod execute_immediate;
 mod explain;
 mod function;
 mod insert;
 mod merge;
+mod partitions;
 mod procedure;
 mod row_level;
+mod session_variable;
 mod show;
 mod store_assignment;
 mod table_properties;
@@ -34,6 +40,8 @@ mod with_relations;
 mod write;
 mod write_v1;
 mod write_v2;
+
+pub(super) use store_assignment::quote_identifier;
 
 impl PlanResolver<'_> {
     /// Resolves a command plan into a logical plan.
@@ -227,8 +235,13 @@ impl PlanResolver<'_> {
                 table: table.into(),
                 options: DropTableOptions { if_exists, purge },
             }),
-            CommandNode::RecoverPartitions { .. } => {
-                Err(PlanError::todo("PlanNode::RecoverPartitions"))
+            CommandNode::RecoverPartitions { table, statement } => {
+                self.resolve_command_recover_partitions(table, &statement, state)
+                    .await
+            }
+            CommandNode::ShowPartitions { table, partition } => {
+                self.resolve_command_show_partitions(table, partition, state)
+                    .await
             }
             CommandNode::IsCached { table } => {
                 self.resolve_catalog_command(CatalogCommand::IsCached {
@@ -238,9 +251,13 @@ impl PlanResolver<'_> {
             CommandNode::CacheTable {
                 table,
                 lazy: _,
-                storage_level: _,
+                storage_level,
                 query,
-            } => self.resolve_catalog_cache_table(table, query, state).await,
+            } => {
+                let level = storage_level.unwrap_or(spec::StorageLevel::DEFAULT);
+                self.resolve_catalog_cache_table(table, query, level, state)
+                    .await
+            }
             CommandNode::UncacheTable { table, if_exists } => {
                 self.resolve_catalog_command(CatalogCommand::UncacheTable {
                     table: table.into(),
@@ -253,7 +270,9 @@ impl PlanResolver<'_> {
                     table: table.into(),
                 })
             }
-            CommandNode::RefreshByPath { .. } => Err(PlanError::todo("PlanNode::RefreshByPath")),
+            CommandNode::RefreshByPath { path } => {
+                self.resolve_catalog_command(CatalogCommand::RefreshByPath { path })
+            }
             CommandNode::CreateIndex {
                 table,
                 index,
@@ -335,6 +354,13 @@ impl PlanResolver<'_> {
                 database,
                 definition,
             } => self.resolve_catalog_create_database(database, definition),
+            CommandNode::AlterDatabase {
+                database,
+                operation,
+            } => self.resolve_catalog_alter_database(database, operation),
+            CommandNode::ShowCurrentNamespace => {
+                self.resolve_catalog_command(CatalogCommand::ShowCurrentNamespace)
+            }
             CommandNode::RegisterFunction(function) => {
                 self.resolve_catalog_register_function(function, state)
             }
@@ -390,6 +416,7 @@ impl PlanResolver<'_> {
                 mode,
                 partition,
                 if_not_exists,
+                options,
             } => {
                 self.resolve_command_insert_into(
                     *input,
@@ -397,6 +424,7 @@ impl PlanResolver<'_> {
                     mode,
                     partition,
                     if_not_exists,
+                    options,
                     state,
                 )
                 .await
@@ -408,9 +436,36 @@ impl PlanResolver<'_> {
             CommandNode::SetVariable { variable, value } => {
                 self.resolve_command_set_variable(variable, value).await
             }
+            CommandNode::ExecuteImmediate { .. } | CommandNode::WithParameters { .. } => Err(
+                PlanError::internal("a statement that runs another is resolved as that one"),
+            ),
+            CommandNode::DeclareSessionVariables {
+                names,
+                replace,
+                data_type,
+                default,
+            } => {
+                self.resolve_command_declare_session_variables(
+                    names, replace, data_type, default, state,
+                )
+                .await
+            }
+            CommandNode::SetSessionVariables { names, values } => {
+                self.resolve_command_set_session_variables(names, values, state)
+                    .await
+            }
+            CommandNode::DropSessionVariable { name, if_exists } => {
+                self.resolve_catalog_command(CatalogCommand::DropSessionVariable {
+                    name: session_variable_name(&name)?,
+                    if_exists,
+                })
+            }
             CommandNode::ResetVariable {
                 variable: Some(variable),
             } => Ok(self.resolve_command_reset_variable(variable)),
+            CommandNode::ShowVariables { .. } => Err(PlanError::unsupported(
+                "SET without a value requires a Spark session",
+            )),
             CommandNode::ResetVariable { variable: None } => {
                 Err(PlanError::unsupported("RESET requires a Spark session"))
             }
@@ -443,7 +498,14 @@ impl PlanResolver<'_> {
                 if_exists,
                 operation,
             } => self.resolve_catalog_alter_table(table, if_exists, operation, state),
-            CommandNode::AlterView { .. } => Err(PlanError::todo("CommandNode::AlterView")),
+            CommandNode::AlterView {
+                view,
+                if_exists: _,
+                operation,
+            } => {
+                self.resolve_catalog_alter_view(view, operation, state)
+                    .await
+            }
             CommandNode::LoadData { .. } => Err(PlanError::todo("CommandNode::LoadData")),
             CommandNode::AnalyzeTable {
                 table,
@@ -503,8 +565,11 @@ impl PlanResolver<'_> {
             CommandNode::CommentOnCatalog { .. } => {
                 Err(PlanError::todo("CommandNode::CommentOnCatalog"))
             }
-            CommandNode::CommentOnDatabase { .. } => {
-                Err(PlanError::todo("CommandNode::CommentOnDatabase"))
+            CommandNode::CommentOnDatabase { database, value } => {
+                self.resolve_catalog_command(CatalogCommand::AlterDatabase {
+                    database: database.into(),
+                    options: AlterDatabaseOptions::SetComment { comment: value },
+                })
             }
             CommandNode::CommentOnTable { table, value } => {
                 self.resolve_comment_on_table(table, value).await

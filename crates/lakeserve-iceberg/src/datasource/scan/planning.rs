@@ -9,6 +9,7 @@ use datafusion::logical_expr::Expr;
 use url::Url;
 
 use super::IcebergScan;
+use super::changes::FileChange;
 use super::files_relation::data_files;
 pub(super) use super::snapshot_files::SnapshotFiles;
 use super::snapshot_files::{CachedManifest, ScanDeletes, load_scan_snapshot_in_background};
@@ -27,6 +28,8 @@ pub struct IcebergFileScanTask {
     pub data_sequence_number: i64,
     pub deletes: MatchedDeletes,
     pub residual: Vec<Expr>,
+    /// What a snapshot did with the file, in a read of changes.
+    pub(crate) change: Option<FileChange>,
 }
 
 impl IcebergFileScanTask {
@@ -166,13 +169,36 @@ impl IcebergScan {
             self.format_version,
         )
         .await?;
+        if let Some(changes) = &self.changes {
+            let (pruning_filters, _) = self.separate_filters(filters);
+            let files = self
+                .changed_files(changes, &pruning_filters, &cache, &store_ctx)
+                .await?;
+            let predicates: Vec<_> = filters
+                .iter()
+                .map(|filter| (filter, Predicate::new(&self.schema, filter)))
+                .collect();
+            planned.tasks = files
+                .into_iter()
+                .filter(|((data_file, _), _)| {
+                    (self.file_sample).is_none_or(|sample| sample.keeps(data_file.file_path()))
+                })
+                .map(|((data_file, sequence), change)| {
+                    Ok(IcebergFileScanTask {
+                        change: Some(change),
+                        ..self.file_scan_task(data_file, sequence, &predicates, None)?
+                    })
+                })
+                .collect::<Result<_>>()?;
+            return Ok(planned);
+        }
         // The top-N of the files of an unfiltered scan of a snapshot without deletes is a query
         // over its files relation alone, which the snapshot keeps.
         let kept_top_n = self.top_n.as_ref().filter(|_| {
             filters.is_empty()
                 && limit.is_none()
                 && self.copy_on_write_predicate.is_none()
-                && self.file_sample.is_none()
+                && self.reads_snapshot()
                 && !snapshot_files.has_delete_manifests()
         });
         if let Some(files) = kept_top_n.and_then(|top_n| snapshot_files.top_n_files(top_n)) {
@@ -187,8 +213,8 @@ impl IcebergScan {
         let file_limit =
             limit.filter(|_| filters.is_empty() && !snapshot_files.has_delete_manifests());
         // Rows dropped after selection would make the selected files cover fewer rows.
-        let selection_limit = file_limit
-            .filter(|_| self.copy_on_write_predicate.is_none() && self.file_sample.is_none());
+        let selection_limit =
+            file_limit.filter(|_| self.copy_on_write_predicate.is_none() && self.reads_snapshot());
         let mut files = self
             .select_data_files(
                 &pruning_filters,
@@ -236,7 +262,7 @@ impl IcebergScan {
             .collect::<Vec<_>>();
         if let Some(top_n) = &self.top_n
             && self.copy_on_write_predicate.is_none()
-            && self.file_sample.is_none()
+            && self.reads_snapshot()
         {
             // Only the files that the top-N takes are asked whether the scan keeps all their rows.
             let before = files.len();
@@ -348,6 +374,7 @@ impl IcebergScan {
             data_sequence_number,
             deletes,
             residual,
+            change: None,
         })
     }
 
@@ -396,19 +423,11 @@ impl IcebergScan {
             .map(|predicate| vec![predicate.clone()]);
         let summary_predicate =
             Predicate::conjunction(&self.schema, summary_filters.as_deref().unwrap_or(filters));
-        let candidates =
-            snapshot_files
-                .data_manifests()
-                .iter()
-                .filter(|manifest| {
-                    let Some(spec) = spec_map.get(&manifest.entry.partition_spec_id) else {
-                        return true;
-                    };
-                    manifest.entry.partitions.as_ref().is_none_or(|summaries| {
-                        summary_predicate.manifest(spec, summaries).may_match()
-                    })
-                })
-                .collect::<Vec<_>>();
+        let candidates = snapshot_files
+            .data_manifests()
+            .iter()
+            .filter(|manifest| may_hold(&manifest.entry, &spec_map, &summary_predicate))
+            .collect::<Vec<_>>();
         let predicate =
             (!filters.is_empty()).then(|| Arc::new(Predicate::conjunction(&self.schema, filters)));
         let Some(limit) = limit.map(|limit| limit as u64) else {
@@ -461,6 +480,19 @@ impl IcebergScan {
             .collect();
         data_files(candidates, &cache.manifests, store_ctx, predicate, &specs).await
     }
+}
+
+/// Whether `manifest` may hold files that match `predicate`, by the partitions it summarizes.
+pub(super) fn may_hold(
+    manifest: &ManifestFile,
+    specs: &HashMap<i32, &PartitionSpec>,
+    predicate: &Predicate,
+) -> bool {
+    let Some(spec) = specs.get(&manifest.partition_spec_id) else {
+        return true;
+    };
+    (manifest.partitions.as_ref())
+        .is_none_or(|summaries| predicate.manifest(spec, summaries).may_match())
 }
 
 /// The live rows of a data manifest by the manifest list's counts; zero when they are missing,
@@ -708,6 +740,7 @@ mod tests {
             data_sequence_number: 1,
             deletes: MatchedDeletes::default(),
             residual: vec![],
+            change: None,
         }
     }
 

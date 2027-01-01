@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit, i256};
-use datafusion::arrow::error::ArrowError;
 use datafusion::functions::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{
@@ -13,8 +12,6 @@ use half::f16;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::error::generic_exec_err;
 use lakeserve_function::scalar::datetime::negate_duration::NegateDuration;
-use lakeserve_function::scalar::datetime::spark_interval::SparkDayTimeIntervalToCalendarInterval;
-use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::math::rand_poisson::RandPoisson;
 use lakeserve_function::scalar::math::randn::Randn;
 use lakeserve_function::scalar::math::random::Random;
@@ -36,44 +33,20 @@ use lakeserve_function::scalar::math::spark_rint::SparkRint;
 use lakeserve_function::scalar::math::spark_round::SparkRound;
 use lakeserve_function::scalar::math::spark_signum::SparkSignum;
 use lakeserve_function::scalar::math::spark_sqrt::SparkSqrt;
+use lakeserve_function::scalar::math::spark_try_arithmetic::TryOperation;
 use lakeserve_function::scalar::math::spark_unhex::SparkUnHex;
 use lakeserve_function::scalar::math::spark_uniform::SparkUniform;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
 use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
-use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8, SparkToUtf8View};
 
-use crate::error::{PlanError, PlanResult};
+use crate::error::PlanResult;
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
-    date_interval_arithmetic, session_timestamp_interval_arithmetic, session_timestamp_subtraction,
+    date_interval_arithmetic, date_subtraction, session_timestamp_interval_arithmetic,
+    session_timestamp_subtraction,
 };
+use crate::function::scalar::try_arithmetic::interval_operator;
 use crate::resolver::{Unified, with_units_of};
-
-fn add_day_time_interval_to_string(
-    string: Expr,
-    interval: Expr,
-    string_type: DataType,
-    session_timezone: Arc<str>,
-    ansi_mode: bool,
-) -> PlanResult<Expr> {
-    let timestamp = ScalarUDF::from(SparkTimestamp::try_new(
-        Some(session_timezone),
-        ansi_mode,
-        false,
-    )?)
-    .call(vec![string]);
-    let calendar_interval =
-        ScalarUDF::from(SparkDayTimeIntervalToCalendarInterval::new()).call(vec![interval]);
-    let shifted = timestamp + calendar_interval;
-    match string_type {
-        DataType::Utf8 => Ok(SparkToUtf8::udf(None).call(vec![shifted])),
-        DataType::LargeUtf8 => Ok(SparkToLargeUtf8::udf(None).call(vec![shifted])),
-        DataType::Utf8View => Ok(SparkToUtf8View::udf(None).call(vec![shifted])),
-        data_type => Err(PlanError::internal(format!(
-            "expected string type for interval arithmetic, got {data_type}"
-        ))),
-    }
-}
 
 /// `expr` as the narrowest decimal holding it if it is an integral literal and `other` is a
 /// decimal, as Spark types it (`DecimalType.fromLiteral`): with `x` a DECIMAL(17,2), `x * 100` is a
@@ -214,6 +187,10 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
         Ok(arguments.one()?)
     } else {
         let (left, right) = arguments.two()?;
+        if let Some(expr) = interval_operator(TryOperation::Add, &left, &right, &function_context)?
+        {
+            return Ok(expr);
+        }
         let (left_type, right_type) = (
             left.get_type(function_context.schema),
             right.get_type(function_context.schema),
@@ -241,26 +218,6 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             return Ok(expr);
         }
         Ok(match (left_type, right_type) {
-            (
-                Ok(string_type @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)),
-                Ok(DataType::Duration(TimeUnit::Microsecond)),
-            ) => add_day_time_interval_to_string(
-                left,
-                right,
-                string_type,
-                Arc::clone(&function_context.plan_config.session_timezone),
-                function_context.plan_config.ansi_mode,
-            )?,
-            (
-                Ok(DataType::Duration(TimeUnit::Microsecond)),
-                Ok(string_type @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)),
-            ) => add_day_time_interval_to_string(
-                right,
-                left,
-                string_type,
-                Arc::clone(&function_context.plan_config.session_timezone),
-                function_context.plan_config.ansi_mode,
-            )?,
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
                 date_interval_arithmetic(
                     left,
@@ -278,6 +235,10 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                     &function_context.plan_config.session_timezone_label(),
                     function_context.schema,
                 )?
+            }
+            (Ok(DataType::Date32), Ok(DataType::Null)) => {
+                let timezone = function_context.plan_config.session_timezone_label();
+                lit(ScalarValue::TimestampMicrosecond(None, Some(timezone)))
             }
             (Ok(left_type), Ok(DataType::Date32)) if left_type.is_numeric() => {
                 cast(left + cast(right, DataType::Int32), DataType::Date32)
@@ -333,6 +294,11 @@ pub(super) fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
         )
     } else {
         let (left, right) = arguments.two()?;
+        if let Some(expr) =
+            interval_operator(TryOperation::Subtract, &left, &right, &function_context)?
+        {
+            return Ok(expr);
+        }
         let (left_type, right_type) = (
             left.get_type(function_context.schema),
             right.get_type(function_context.schema),
@@ -371,6 +337,9 @@ pub(super) fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             return Ok(expr);
         }
         Ok(match (left_type, right_type) {
+            (Ok(DataType::Date32), Ok(DataType::Date32)) => {
+                date_subtraction(left, right, function_context.schema.as_ref())?
+            }
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
                 date_interval_arithmetic(
                     left,
@@ -420,6 +389,10 @@ fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
     } = input;
 
     let (left, right) = arguments.two()?;
+    if let Some(expr) = interval_operator(TryOperation::Multiply, &left, &right, &function_context)?
+    {
+        return Ok(expr);
+    }
     let (left_type, right_type) = (
         left.get_type(function_context.schema),
         right.get_type(function_context.schema),
@@ -435,20 +408,6 @@ fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
         return Ok(expr);
     }
     Ok(match (left_type, right_type) {
-        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                cast(left, DataType::Int64) * right,
-                DataType::Duration(TimeUnit::Microsecond),
-            )
-        }
-        (Ok(_), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                left * cast(right, DataType::Int64),
-                DataType::Duration(TimeUnit::Microsecond),
-            )
-        }
         (left_type, right_type @ Ok(_)) => spark_arithmetic(
             left,
             Operator::Multiply,
@@ -508,19 +467,19 @@ fn is_zero_literal(expr: &Expr) -> bool {
     }
 }
 
+/// The error of a zero divisor, by its condition.
+fn by_zero(condition: &str) -> Expr {
+    RaiseError::condition(condition, &[("config", "\"spark.sql.ansi.enabled\"")])
+}
+
 /// Returns a guarded divisor expression that handles division by zero at runtime.
 ///
 /// In non-ANSI mode: returns `nullif(divisor, 0)`, which is NULL when the divisor is zero.
-/// In ANSI mode: returns `CASE WHEN divisor = 0 THEN raise_error(msg) ELSE divisor END`.
+/// In ANSI mode: returns `CASE WHEN divisor = 0 THEN error ELSE divisor END`.
 ///
 /// This wraps the divisor itself (not the entire division expression) to avoid
 /// duplicating complex divisor expressions (e.g., window functions) in the plan.
-fn make_safe_divisor(
-    divisor: Expr,
-    divisor_type: &DataType,
-    ansi_mode: bool,
-    error_message: &str,
-) -> Expr {
+fn make_safe_divisor(divisor: Expr, divisor_type: &DataType, ansi_mode: bool, error: Expr) -> Expr {
     // Skip wrapping for Interval/Duration types (cannot be compared to lit(0)).
     if matches!(divisor_type, DataType::Interval(_) | DataType::Duration(_)) {
         return divisor;
@@ -528,13 +487,9 @@ fn make_safe_divisor(
 
     if ansi_mode {
         let zero_check = divisor.clone().eq(lit(0));
-        let raise = Expr::ScalarFunction(expr::ScalarFunction {
-            func: Arc::new(RaiseError::udf()),
-            args: vec![lit(error_message)],
-        });
         Expr::Case(expr::Case {
             expr: None,
-            when_then_expr: vec![(Box::new(zero_check), Box::new(raise))],
+            when_then_expr: vec![(Box::new(zero_check), Box::new(error))],
             else_expr: Some(Box::new(divisor)),
         })
     } else {
@@ -562,14 +517,15 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
     } = input;
 
     let (dividend, divisor) = arguments.two()?;
+    if let Some(expr) =
+        interval_operator(TryOperation::Divide, &dividend, &divisor, &function_context)?
+    {
+        return Ok(expr);
+    }
 
-    // Plan-time check for literal zero divisors (fast path, better error UX).
-    if is_zero_literal(&divisor) {
-        if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::DivideByZero));
-        } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
-        }
+    // In ANSI mode the guard below fails, but only where the value is needed.
+    if is_zero_literal(&divisor) && !function_context.plan_config.ansi_mode {
+        return Ok(Expr::Literal(ScalarValue::Null, None));
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
@@ -586,7 +542,7 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
         divisor,
         &effective_divisor_type,
         ansi_mode,
-        "Division by zero",
+        by_zero("DIVIDE_BY_ZERO"),
     );
 
     // Spark's decimal division: its result type and rounding, with integral operands treated as
@@ -615,15 +571,7 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
         | (Ok(_), Ok(DataType::Decimal128(_, _)))
         | (Ok(DataType::Decimal256(_, _)), Ok(_))
         | (Ok(_), Ok(DataType::Decimal256(_, _)))
-        | (Ok(DataType::Interval(IntervalUnit::YearMonth)), Ok(_))
         | (Ok(DataType::Interval(IntervalUnit::DayTime)), Ok(_)) => dividend / divisor,
-        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                cast(dividend, DataType::Int64) / divisor,
-                DataType::Duration(TimeUnit::Microsecond),
-            )
-        }
         (Ok(_), Ok(_)) => cast(dividend, DataType::Float64) / cast(divisor, DataType::Float64),
         // Without the operand types, fall back to DataFusion's operator rather than fail the
         // query. TODO: An operator such as `Operator::SparkDivide` would keep Spark's semantics.
@@ -650,13 +598,9 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors.
-    if is_zero_literal(&divisor) {
-        if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::DivideByZero));
-        } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
-        }
+    // In ANSI mode the guard below fails, but only where the value is needed.
+    if is_zero_literal(&divisor) && !function_context.plan_config.ansi_mode {
+        return Ok(Expr::Literal(ScalarValue::Null, None));
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
@@ -673,7 +617,7 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
         divisor,
         &effective_divisor_type,
         ansi_mode,
-        "Division by zero",
+        by_zero("DIVIDE_BY_ZERO"),
     );
 
     let div_expr = match (&dividend_type, &divisor_type) {
@@ -879,15 +823,9 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors.
-    if is_zero_literal(&divisor) {
-        if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::ArithmeticOverflow(
-                "Remainder by zero".to_string(),
-            )));
-        } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
-        }
+    // In ANSI mode the guard below fails, but only where the value is needed.
+    if is_zero_literal(&divisor) && !function_context.plan_config.ansi_mode {
+        return Ok(Expr::Literal(ScalarValue::Null, None));
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
@@ -899,7 +837,7 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<Expr> {
         divisor,
         &effective_divisor_type,
         ansi_mode,
-        "Remainder by zero",
+        by_zero("REMAINDER_BY_ZERO"),
     );
 
     Ok(Expr::BinaryExpr(BinaryExpr {

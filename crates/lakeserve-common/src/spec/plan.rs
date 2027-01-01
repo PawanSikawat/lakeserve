@@ -145,7 +145,60 @@ impl CommandPlan {
                 | CommandNode::DescribeTable { .. }
                 | CommandNode::ShowCreateTable { .. }
                 | CommandNode::ShowTables { .. }
+                | CommandNode::ShowPartitions { .. }
         )
+    }
+
+    /// Whether the command is run for its effect alone, so that its result in Spark has neither
+    /// columns nor rows. `EXECUTE IMMEDIATE` does not tell, as its statement is not known.
+    pub fn has_no_result(&self) -> bool {
+        match &self.node {
+            CommandNode::WithRelations { root, .. } => root.has_no_result(),
+            CommandNode::WithParameters { input, .. } => input.has_no_result(),
+            CommandNode::AlterDatabase { .. }
+            | CommandNode::AlterTable { .. }
+            | CommandNode::AlterView { .. }
+            | CommandNode::CacheTable { .. }
+            | CommandNode::ClearCache
+            | CommandNode::CommentOnCatalog { .. }
+            | CommandNode::CommentOnColumn { .. }
+            | CommandNode::CommentOnDatabase { .. }
+            | CommandNode::CommentOnTable { .. }
+            | CommandNode::CreateCatalog { .. }
+            | CommandNode::CreateDatabase { .. }
+            | CommandNode::CreateIndex { .. }
+            | CommandNode::CreateTable { .. }
+            | CommandNode::CreateTableAsSelect { .. }
+            | CommandNode::CreateTableLike { .. }
+            | CommandNode::CreateTemporaryView { .. }
+            | CommandNode::CreateView { .. }
+            | CommandNode::Delete { .. }
+            | CommandNode::DropDatabase { .. }
+            | CommandNode::DropFunction { .. }
+            | CommandNode::DropIndex { .. }
+            | CommandNode::DropTable { .. }
+            | CommandNode::DropTemporaryView { .. }
+            | CommandNode::DropView { .. }
+            | CommandNode::InsertInto { .. }
+            | CommandNode::InsertOverwriteDirectory { .. }
+            | CommandNode::LoadData { .. }
+            | CommandNode::MergeInto(_)
+            | CommandNode::MultiInsert { .. }
+            | CommandNode::RecoverPartitions { .. }
+            | CommandNode::RefreshByPath { .. }
+            | CommandNode::RefreshFunction { .. }
+            | CommandNode::RefreshTable { .. }
+            | CommandNode::RegisterFunction(_)
+            | CommandNode::RegisterTableFunction(_)
+            | CommandNode::SetCurrentCatalog { .. }
+            | CommandNode::SetCurrentDatabase { .. }
+            | CommandNode::TruncateTable { .. }
+            | CommandNode::UncacheTable { .. }
+            | CommandNode::Update { .. }
+            | CommandNode::Write(_)
+            | CommandNode::WriteTo(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -172,6 +225,8 @@ pub enum QueryNode {
         condition: Expr,
     },
     Join(Join),
+    AsOfJoin(Box<AsOfJoin>),
+    NearestByJoin(NearestByJoin),
     SetOperation(SetOperation),
     /// The inputs of a long chain of `UNION ALL`, joined from the left as `(a UNION ALL b) UNION
     /// ALL c`: in a list, as whatever recurses over a statement takes stack for each level.
@@ -266,6 +321,8 @@ pub enum QueryNode {
         metrics: Vec<Expr>,
     },
     Parse(Parse),
+    /// A row for each column, and a column for each row (`df.transpose`).
+    Transpose(Transpose),
     /// A user function applied to each group. It belongs to Python UDF support, which is a work in
     /// progress and not reachable from any public API: see [`crate::unsupported`].
     GroupMap(GroupMap),
@@ -389,6 +446,16 @@ pub enum QueryNode {
     },
 }
 
+/// What `SET VARIABLE` gives its variables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionVariableValues {
+    /// A value for each.
+    Expressions(Vec<Expr>),
+    /// The columns of the only row of a query, or nulls if it has none.
+    Query(Box<QueryPlan>),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum CommandNode {
@@ -487,8 +554,15 @@ pub enum CommandNode {
         /// The query for `CREATE TABLE ... AS SELECT ...` (CTAS) statements.
         query: Box<QueryPlan>,
     },
+    /// The statement is named in errors.
     RecoverPartitions {
         table: ObjectName,
+        statement: String,
+    },
+    ShowPartitions {
+        table: ObjectName,
+        /// The values of some partition columns, to show only partitions that have them.
+        partition: Vec<(Identifier, Option<Expr>)>,
     },
     IsCached {
         table: ObjectName,
@@ -525,6 +599,12 @@ pub enum CommandNode {
         #[serde(flatten)]
         definition: DatabaseDefinition,
     },
+    AlterDatabase {
+        database: ObjectName,
+        operation: AlterDatabaseOperation,
+    },
+    /// `SHOW CURRENT NAMESPACE`.
+    ShowCurrentNamespace,
     DropDatabase {
         database: ObjectName,
         if_exists: bool,
@@ -606,6 +686,8 @@ pub enum CommandNode {
         mode: InsertMode,
         partition: Vec<(Identifier, Option<Expr>)>,
         if_not_exists: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<(String, String)>,
     },
     /// The inserts of `FROM t INSERT INTO a SELECT ... INSERT INTO b SELECT ...`, in order.
     MultiInsert {
@@ -624,7 +706,43 @@ pub enum CommandNode {
         variable: String,
         value: String,
     },
+    /// `DECLARE VARIABLE`: variables of the session, each with the value and the default `default`.
+    /// Runs the statement that `statement` is the text of. Its row goes to the variables, if there are
+    /// any.
+    ExecuteImmediate {
+        statement: Expr,
+        variables: Option<Vec<ObjectName>>,
+        /// The values of the parameters, those with a name as [`Expr::Alias`].
+        arguments: Vec<Expr>,
+    },
+    /// A command whose expressions have parameters, like [`QueryNode::WithParameters`].
+    WithParameters {
+        input: Box<CommandPlan>,
+        positional_arguments: Vec<Expr>,
+        named_arguments: Vec<(String, Expr)>,
+    },
+    DeclareSessionVariables {
+        names: Vec<ObjectName>,
+        replace: bool,
+        /// The type of the default, if it is not given.
+        data_type: Option<DataType>,
+        default: Option<Expr>,
+    },
+    /// `SET VARIABLE`
+    SetSessionVariables {
+        names: Vec<ObjectName>,
+        values: SessionVariableValues,
+    },
+    /// `DROP TEMPORARY VARIABLE`
+    DropSessionVariable {
+        name: ObjectName,
+        if_exists: bool,
+    },
     /// `RESET <variable>`, or `RESET` for all variables when `variable` is `None`.
+    /// The value of a setting, or all settings that the session changed.
+    ShowVariables {
+        variable: Option<String>,
+    },
     ResetVariable {
         variable: Option<String>,
     },
@@ -842,10 +960,7 @@ pub struct TableSample {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum TableSampleMethod {
     Percent {
-        value: Expr,
-    },
-    Rows {
-        value: Expr,
+        value: Box<Expr>,
     },
     Bucket {
         numerator: usize,
@@ -880,6 +995,45 @@ pub struct Join {
     pub join_type: JoinType,
     pub join_criteria: Option<JoinCriteria>,
     pub join_data_type: Option<JoinDataType>,
+}
+
+/// A join of each row with the one row of the other side that is nearest by a column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsOfJoin {
+    pub left: Box<QueryPlan>,
+    pub right: Box<QueryPlan>,
+    pub left_as_of: Expr,
+    pub right_as_of: Expr,
+    pub criteria: Option<JoinCriteria>,
+    /// Whether a row without a match has a row too.
+    pub is_outer: bool,
+    /// The greatest distance of a match.
+    pub tolerance: Option<Expr>,
+    pub allow_exact_matches: bool,
+    pub direction: AsOfDirection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AsOfDirection {
+    Backward,
+    Forward,
+    Nearest,
+}
+
+/// A join of each row with the first rows of the other side by a ranking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NearestByJoin {
+    pub left: Box<QueryPlan>,
+    pub right: Box<QueryPlan>,
+    pub ranking: Expr,
+    pub num_results: i32,
+    /// Whether a row without a match has a row too.
+    pub is_outer: bool,
+    /// Whether the least value is the best.
+    pub smallest_first: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1023,6 +1177,14 @@ pub struct Unpivot {
 pub struct UnpivotValue {
     pub columns: Vec<Expr>,
     pub alias: Option<Identifier>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transpose {
+    pub input: Box<QueryPlan>,
+    /// The column whose values are the names of the new columns, or the first one.
+    pub index: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1194,6 +1356,14 @@ pub struct TableColumnIdentity {
     pub start: Option<i64>,
     pub step: Option<i64>,
     pub allow_explicit_insert: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum AlterDatabaseOperation {
+    SetLocation { location: String },
+    SetProperties { properties: Vec<(String, String)> },
+    UnsetProperties { keys: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1394,7 +1564,7 @@ pub struct Replacement {
     pub new_value: Literal,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageLevel {
     pub use_disk: bool,
@@ -1404,18 +1574,32 @@ pub struct StorageLevel {
     pub replication: usize,
 }
 
+impl StorageLevel {
+    /// The level of what is not cached.
+    pub const NONE: Self = Self {
+        use_disk: false,
+        use_memory: false,
+        use_off_heap: false,
+        deserialized: false,
+        replication: 1,
+    };
+
+    /// The level of what is cached without a level: `MEMORY_AND_DISK`.
+    pub const DEFAULT: Self = Self {
+        use_disk: true,
+        use_memory: true,
+        use_off_heap: false,
+        deserialized: true,
+        replication: 1,
+    };
+}
+
 impl FromStr for StorageLevel {
     type Err = CommonError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_uppercase().as_str() {
-            "NONE" => Ok(Self {
-                use_disk: false,
-                use_memory: false,
-                use_off_heap: false,
-                deserialized: false,
-                replication: 1,
-            }),
+            "NONE" => Ok(Self::NONE),
             "DISK_ONLY" => Ok(Self {
                 use_disk: true,
                 use_memory: false,
@@ -1465,13 +1649,7 @@ impl FromStr for StorageLevel {
                 deserialized: false,
                 replication: 2,
             }),
-            "MEMORY_AND_DISK" => Ok(Self {
-                use_disk: true,
-                use_memory: true,
-                use_off_heap: false,
-                deserialized: true,
-                replication: 1,
-            }),
+            "MEMORY_AND_DISK" => Ok(Self::DEFAULT),
             "MEMORY_AND_DISK_2" => Ok(Self {
                 use_disk: true,
                 use_memory: true,
@@ -1620,8 +1798,20 @@ pub enum AlterTableOperation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AlterViewOperation {
-    Unknown,
-    // TODO: add all the alter view operations
+    /// `ALTER VIEW ... AS query`, with the text of the query.
+    Query {
+        definition: String,
+        input: Box<QueryPlan>,
+    },
+    Rename {
+        name: ObjectName,
+    },
+    SetProperties {
+        properties: Vec<(String, String)>,
+    },
+    UnsetProperties {
+        keys: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

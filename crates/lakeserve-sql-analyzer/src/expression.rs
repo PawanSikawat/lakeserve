@@ -3,14 +3,16 @@ use std::iter::once;
 use chrono::{NaiveDate, NaiveTime};
 use lakeserve_common::spec::{self};
 use lakeserve_common::stack::{check_chain, deeper};
+use lakeserve_common::utils::datetime::SpecialDatetime;
 use lakeserve_sql_parser::ast::expression::{
     AtomExpr, BinaryOperator, CaseElse, CaseWhen, DuplicateTreatment, Expr, FilterClause,
     FunctionArgument, FunctionArgumentList, FunctionExpr, GroupingAnalytics, GroupingColumns,
     GroupingElement, GroupingExpr, GroupingSet, LambdaFunctionParameters, NullTreatment,
     OrderByExpr, OrderDirection, OrderNulls, OverClause, PatternEscape, PatternQuantifier,
     TableArgumentExprs, TableArgumentOrder, TableArgumentPartitioning, TableArgumentPartitions,
-    TableArgumentSortItems, TableExpr, TrimExpr, UnaryOperator, WildcardExcept, WindowFrame,
-    WindowFrameBound, WindowModifier, WindowSpec, WithinGroupClause,
+    TableArgumentSortItems, TableExpr, TrimExpr, UnaryOperator, VariantPath, VariantPathElement,
+    VariantPathStart, VariantPathStep, WildcardExcept, WindowFrame, WindowFrameBound,
+    WindowModifier, WindowSpec, WithinGroupClause,
 };
 use lakeserve_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
 use lakeserve_sql_parser::ast::literal::{NumberLiteral, StringLiteral};
@@ -25,7 +27,7 @@ use lakeserve_sql_parser::tree::TreeText;
 use crate::data_type::from_ast_data_type;
 use crate::error::{SqlError, SqlResult};
 use crate::literal::interval::{IntervalValue, from_ast_signed_interval};
-use crate::literal::utils::Signed;
+use crate::literal::utils::{Signed, trim_all};
 use crate::parse_checks::is_resolved_literal;
 use crate::parser::{parse_date, parse_time, parse_timestamp};
 use crate::query::{from_ast_named_expression, from_ast_query};
@@ -98,6 +100,53 @@ impl TryFrom<Vec<WindowModifier>> for WindowModifiers {
 }
 fn negated(expr: spec::Expr) -> spec::Expr {
     function_call("not", vec![expr])
+}
+
+/// The path in the form of a JSON path, and its last name, which is that of the column.
+fn from_ast_variant_path(path: VariantPath) -> SqlResult<(String, Option<String>)> {
+    fn push_name(name: String, text: &mut String, last: &mut Option<String>) {
+        if name.contains(['.', '[', '\'', '"', '`', '\\']) || name.is_empty() {
+            let name = name.replace('\\', "\\\\").replace('\'', "\\'");
+            text.push_str(&format!("['{name}']"));
+        } else {
+            text.push('.');
+            text.push_str(&name);
+        }
+        *last = Some(name);
+    }
+
+    let mut text = "$".to_string();
+    let mut last = None;
+    let push_element = |element, text: &mut String, last: &mut Option<String>| {
+        match element {
+            VariantPathElement::Name(name) => push_name(from_ast_string(name)?, text, last),
+            VariantPathElement::Index(index) => {
+                if index.suffix.is_some() || !index.value.bytes().all(|c| c.is_ascii_digit()) {
+                    return Err(SqlError::invalid(format!(
+                        "position in a variant's array: {}",
+                        index.value
+                    )));
+                }
+                text.push_str(&format!("[{}]", index.value));
+            }
+        }
+        Ok(())
+    };
+    match path.first {
+        VariantPathStart::Field(name) => push_name(name.value, &mut text, &mut last),
+        VariantPathStart::Element(_, element, _) => {
+            push_element(element, &mut text, &mut last)?;
+        }
+    }
+    for step in path.steps {
+        match step {
+            VariantPathStep::Field(_, name) => push_name(name.value, &mut text, &mut last),
+            VariantPathStep::Element(_, element, _) => {
+                push_element(element, &mut text, &mut last)?;
+            }
+        }
+    }
+    Ok((text, last))
 }
 
 fn function_call(name: &str, arguments: Vec<spec::Expr>) -> spec::Expr {
@@ -406,6 +455,19 @@ fn from_ast_nested_expression(expr: Expr) -> SqlResult<spec::Expr> {
             Ok(spec::Expr::UnresolvedExtractValue {
                 child: Box::new(expr),
                 extraction: Box::new(from_ast_expression(*subscript)?),
+            })
+        }
+        Expr::VariantPath(expr, _, path) => {
+            let (path, name) = from_ast_variant_path(path)?;
+            let path = spec::Expr::Literal(spec::Literal::Utf8 { value: Some(path) });
+            let value = function_call("variant_get", vec![from_ast_expression(*expr)?, path]);
+            Ok(match name {
+                Some(name) => spec::Expr::Alias {
+                    expr: Box::new(value),
+                    name: vec![name.into()],
+                    metadata: None,
+                },
+                None => value,
             })
         }
         Expr::Collate(expr, _, collation) => {
@@ -1481,8 +1543,10 @@ pub(crate) fn from_ast_window(window: WindowSpec) -> SqlResult<spec::Window> {
 
 /// The value of a typed literal, which must parse as its type, as Spark checks it while parsing.
 fn typed_literal(value: StringLiteral, type_name: &str) -> SqlResult<String> {
-    let value = from_ast_string(value)?;
+    let value = trim_all(&from_ast_string(value)?).to_string();
+    let special = type_name != "TIME" && SpecialDatetime::parse(&value).is_some();
     let valid = match type_name {
+        _ if special => true,
         "DATE" => parse_date(&value).and_then(NaiveDate::try_from).is_ok(),
         "TIME" => parse_time(&value).and_then(NaiveTime::try_from).is_ok(),
         _ => parse_timestamp(&value).and_then(|x| x.into_naive()).is_ok(),

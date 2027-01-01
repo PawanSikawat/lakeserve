@@ -279,6 +279,10 @@ its value: `SET spark.sql.ansi.enabled = maybe` fails with
 | `spark.sql.ansi.enabled` | `true` | ANSI mode: errors on overflow, invalid casts and the like, as in Spark. | Stable |
 | `spark.sql.storeAssignmentPolicy` | `ANSI` | How values are coerced when written into table columns: `ANSI`, `STRICT` or `LEGACY`. | Stable |
 | `spark.sql.sources.partitionOverwriteMode` | `STATIC` | Whether `INSERT OVERWRITE` of a partitioned table replaces all partitions (`STATIC`) or only those it writes (`DYNAMIC`); a write's own option takes precedence. | Stable |
+| `spark.wap.branch`, `spark.wap.id` | unset | The branch that reads and writes of Iceberg tables with `write.wap.enabled=true` use, or the ID that writes to them are staged under. See [Write-audit-publish](iceberg.md#write-audit-publish). | Experimental |
+| `spark.sql.iceberg.snapshot-property.<key>` | unset | Adds `<key>` to the summary of the snapshots that the session's writes commit, as the write option `snapshot-property.<key>` does. | Experimental |
+| `spark.sql.iceberg.distribution-mode`, `spark.sql.iceberg.compression-codec`, `spark.sql.iceberg.compression-level`, `spark.sql.iceberg.merge-schema`, `spark.sql.iceberg.shred-variants`, `spark.sql.iceberg.variant-inference-buffer-size` | unset | The session's value of the [Iceberg write option](iceberg.md#write-options) of that name. It goes before the table's property, and a write's own option goes before it. | Experimental |
+| `spark.sql.sources.partitionColumnTypeInference.enabled` | `true` | Whether the partition columns of files read by their path, such as `day` in `day=2024-01-02`, have the type of their values. `false` makes them strings. | Stable |
 | `spark.sql.sources.default` | `parquet` | The data source format used when a read or write names none. | Stable |
 | `spark.sql.mapKeyDedupPolicy` | `EXCEPTION` | What map functions do with duplicate keys: `EXCEPTION` or `LAST_WIN`. | Stable |
 | `spark.sql.groupByAliases` | `true` | Whether `GROUP BY` may name select-list aliases. | Stable |
@@ -291,6 +295,7 @@ its value: `SET spark.sql.ansi.enabled = maybe` fails with
 | `spark.sql.crossJoin.enabled` | `true` | Whether a join without a condition is allowed without `CROSS JOIN`. | Experimental |
 | `spark.sql.orderByOrdinal` | `true` | Whether `ORDER BY 1` refers to the first select-list item. | Experimental |
 | `spark.sql.pivotMaxValues` | `10000` | The most distinct values a `PIVOT` without a value list collects; more is an error. A negative count fails the `SET`. | Experimental |
+| `spark.sql.transposeMaxValues` | `500` | The most rows that `transpose` of a DataFrame makes columns of; more is an error. A negative count fails the `SET`. | Experimental |
 | `spark.sql.cteRecursionLevelLimit` | `100` | The levels a recursive common table expression may reach when it has no `MAX RECURSION LEVEL`; more is an error. `-1` removes the limit. | Experimental |
 | `spark.sql.cteRecursionRowLimit` | `1000000` | The rows at which a recursive common table expression fails, unless a `LIMIT` is directly on it. `-1` removes the limit. | Experimental |
 | `spark.sql.legacy.typeCoercion.datetimeToString.enabled` | `false` | Whether non-ANSI comparisons of dates or timestamps with strings cast them to strings. | Experimental |

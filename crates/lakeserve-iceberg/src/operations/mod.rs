@@ -12,11 +12,13 @@
 
 pub mod action;
 pub mod bootstrap;
+pub mod commit_branch;
 pub mod commit_retry;
 pub(crate) mod dangling_deletes;
 mod dv_merge;
 pub mod helpers;
-mod manifest_merge;
+pub(crate) mod manifest_merge;
+pub(crate) mod manifest_rewrite;
 mod manifests;
 pub mod metadata_commit;
 pub mod purge;
@@ -29,22 +31,25 @@ pub mod write;
 
 pub use action::*;
 pub use bootstrap::*;
+pub use commit_branch::CommitBranch;
 pub use snapshot::*;
 pub use statement::CommitStatement;
 
 use crate::spec::{FormatVersion, Snapshot};
 
+/// The state of a table that a commit adds a snapshot to.
 pub struct Transaction {
     table_uri: String,
-    snapshot: Snapshot,
+    parent: Option<Snapshot>,
     last_sequence_number: i64,
 }
 
 impl Transaction {
-    pub fn new(table_uri: String, snapshot: Snapshot, last_sequence_number: i64) -> Self {
+    /// Adds a snapshot after `parent`, or the first one.
+    pub fn new(table_uri: String, parent: Option<Snapshot>, last_sequence_number: i64) -> Self {
         Self {
             table_uri,
-            snapshot,
+            parent,
             last_sequence_number,
         }
     }
@@ -53,8 +58,8 @@ impl Transaction {
         &self.table_uri
     }
 
-    pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
+    pub fn parent(&self) -> Option<&Snapshot> {
+        self.parent.as_ref()
     }
 
     pub fn next_sequence_number(&self, format_version: FormatVersion) -> Result<i64, String> {

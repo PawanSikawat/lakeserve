@@ -35,6 +35,11 @@ struct RelationMetadata {
 
 /// Extract a [`spec::TableColumnDefinition`] from a field, preserving metadata
 /// like generation expressions and comments.
+/// The name of a join type, as Spark compares it.
+fn join_type_name(join_type: &str) -> String {
+    join_type.to_lowercase().replace('_', "")
+}
+
 fn table_column_definition_from_field(field: &Arc<spec::Field>) -> spec::TableColumnDefinition {
     use lakeserve_common_datafusion::catalog::SPARK_GENERATION_EXPRESSION_METADATA_KEY;
     use lakeserve_common_datafusion::column_features::ColumnFeatureKey;
@@ -211,9 +216,7 @@ impl RelationNode {
                             options,
                         } = x;
                         spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
-                            name: from_ast_object_name(parse_object_name(
-                                unparsed_identifier.as_str(),
-                            )?)?,
+                            name: object_name(&unparsed_identifier)?,
                             temporal: None,
                             sample: None,
                             options: options.into_iter().collect(),
@@ -577,7 +580,11 @@ impl RelationNode {
                     }
                     spec::Plan::Command(command) => {
                         if !positional_arguments.is_empty() || !named_arguments.is_empty() {
-                            Err(SparkError::invalid("command with parameters"))
+                            Ok(RelationNode::Command(spec::CommandNode::WithParameters {
+                                input: Box::new(command),
+                                positional_arguments,
+                                named_arguments,
+                            }))
                         } else {
                             Ok(RelationNode::Command(command.node))
                         }
@@ -991,7 +998,64 @@ impl RelationNode {
             RelType::CommonInlineUserDefinedTableFunction(_) => {
                 Err(unsupported::user_code(UserCodeKind::PythonTableFunction).into())
             }
-            RelType::AsOfJoin(_) => Err(SparkError::todo("as of join")),
+            RelType::AsOfJoin(join) => {
+                let sc::AsOfJoin {
+                    left,
+                    right,
+                    left_as_of,
+                    right_as_of,
+                    join_expr,
+                    using_columns,
+                    join_type,
+                    tolerance,
+                    allow_exact_matches,
+                    direction,
+                } = *join;
+                let left = left.required("as-of join left")?;
+                let right = right.required("as-of join right")?;
+                let left_as_of = left_as_of.required("as-of join left column")?;
+                let right_as_of = right_as_of.required("as-of join right column")?;
+                let criteria = match join_expr {
+                    Some(condition) => Some(spec::JoinCriteria::On(condition.try_into()?)),
+                    None if using_columns.is_empty() => None,
+                    None => {
+                        let names = using_columns.into_iter().map(|name| name.into());
+                        Some(spec::JoinCriteria::Using(names.collect()))
+                    }
+                };
+                let is_outer = match join_type_name(&join_type).as_str() {
+                    "inner" | "" => false,
+                    "left" | "leftouter" => true,
+                    _ => {
+                        return Err(SparkError::invalid(format!(
+                            "requirement failed: Unsupported as-of join type {join_type}"
+                        )));
+                    }
+                };
+                let direction = match direction.to_lowercase().as_str() {
+                    "backward" => spec::AsOfDirection::Backward,
+                    "forward" => spec::AsOfDirection::Forward,
+                    "nearest" => spec::AsOfDirection::Nearest,
+                    _ => {
+                        return Err(SparkError::AnalysisError(format!(
+                            "[AS_OF_JOIN.UNSUPPORTED_DIRECTION] Invalid as-of join. Unsupported as-of join direction '{direction}'. Supported as-of join direction include: 'forward', 'backward', 'nearest'."
+                        )));
+                    }
+                };
+                Ok(RelationNode::Query(spec::QueryNode::AsOfJoin(Box::new(
+                    spec::AsOfJoin {
+                        left: Box::new((*left).try_into()?),
+                        right: Box::new((*right).try_into()?),
+                        left_as_of: left_as_of.try_into()?,
+                        right_as_of: right_as_of.try_into()?,
+                        criteria,
+                        is_outer,
+                        tolerance: tolerance.map(|x| x.try_into()).transpose()?,
+                        allow_exact_matches,
+                        direction,
+                    },
+                ))))
+            }
             RelType::CommonInlineUserDefinedDataSource(_) => {
                 Err(unsupported::user_code(UserCodeKind::PythonDataSource).into())
             }
@@ -1018,13 +1082,30 @@ impl RelationNode {
                     }
                 }
             }
-            RelType::Transpose(_) => Err(SparkError::todo("transpose")),
+            RelType::Transpose(transpose) => {
+                let sc::Transpose {
+                    input,
+                    index_columns,
+                } = *transpose;
+                let input = input.required("transpose input")?;
+                let mut index_columns = index_columns.into_iter();
+                let index = index_columns.next();
+                if index_columns.next().is_some() {
+                    return Err(SparkError::unsupported("transpose by several columns"));
+                }
+                Ok(RelationNode::Query(spec::QueryNode::Transpose(
+                    spec::Transpose {
+                        input: Box::new((*input).try_into()?),
+                        index: index.map(|index| index.try_into()).transpose()?,
+                    },
+                )))
+            }
             RelType::UnresolvedTableValuedFunction(function) => {
                 let sc::UnresolvedTableValuedFunction {
                     function_name,
                     arguments,
                 } = function;
-                let name = from_ast_object_name(parse_object_name(function_name.as_str())?)?;
+                let name = object_name(&function_name)?;
                 let mut positional = vec![];
                 let mut named = vec![];
                 for argument in arguments {
@@ -1255,11 +1336,76 @@ impl RelationNode {
             }
             RelType::Catalog(catalog) => Ok(RelationNode::Command(catalog.try_into()?)),
             RelType::RelationChanges(_) => Err(SparkError::unsupported("relation changes")),
-            RelType::NearestByJoin(_) => Err(SparkError::unsupported("nearest-by join")),
+            RelType::NearestByJoin(join) => {
+                let sc::NearestByJoin {
+                    left,
+                    right,
+                    ranking_expression,
+                    num_results,
+                    join_type,
+                    mode,
+                    direction,
+                } = *join;
+                let left = left.required("nearest-by join left")?;
+                let right = right.required("nearest-by join right")?;
+                let ranking = ranking_expression.required("nearest-by join ranking expression")?;
+                let refused = |class: &str, what: String| {
+                    Err(SparkError::AnalysisError(format!(
+                        "[NEAREST_BY_JOIN.{class}] Invalid nearest-by join. Unsupported nearest-by join {what}."
+                    )))
+                };
+                // An approximate answer may be the exact one.
+                if !["approx", "exact"].contains(&mode.to_lowercase().as_str()) {
+                    let what = format!("mode '{mode}'. Supported modes include: 'approx', 'exact'");
+                    return refused("UNSUPPORTED_MODE", what);
+                }
+                let smallest_first = match direction.to_lowercase().as_str() {
+                    "distance" => true,
+                    "similarity" => false,
+                    _ => {
+                        let what = format!(
+                            "direction '{direction}'. Supported nearest-by join directions include: 'distance', 'similarity'"
+                        );
+                        return refused("UNSUPPORTED_DIRECTION", what);
+                    }
+                };
+                let is_outer = match join_type_name(&join_type).as_str() {
+                    "inner" | "" => false,
+                    "left" | "leftouter" => true,
+                    _ => {
+                        let what =
+                            format!("type {join_type}. Supported types: 'INNER', 'LEFT OUTER'");
+                        return refused("UNSUPPORTED_JOIN_TYPE", what);
+                    }
+                };
+                Ok(RelationNode::Query(spec::QueryNode::NearestByJoin(
+                    spec::NearestByJoin {
+                        left: Box::new((*left).try_into()?),
+                        right: Box::new((*right).try_into()?),
+                        ranking: ranking.try_into()?,
+                        num_results,
+                        is_outer,
+                        smallest_first,
+                    },
+                )))
+            }
             RelType::MlRelation(_) => Err(SparkError::unsupported("ML relation")),
             RelType::Extension(_) => Err(SparkError::unsupported("extension relation")),
             RelType::Unknown(_) => Err(SparkError::unsupported("unknown relation")),
         }
+    }
+}
+
+/// The name that a string of the client spells, which may be qualified and quoted.
+fn object_name(name: &str) -> SparkResult<spec::ObjectName> {
+    Ok(from_ast_object_name(parse_object_name(name)?)?)
+}
+
+/// `name` in `database`, where it is one plain part, or what it spells without a database.
+fn name_in(database: Option<String>, name: String) -> SparkResult<spec::ObjectName> {
+    match database {
+        Some(database) => Ok(object_name(&database)?.child(name)),
+        None => object_name(&name),
     }
 }
 
@@ -1277,7 +1423,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::SetCurrentDatabase(x) => {
                 let sc::SetCurrentDatabase { db_name } = x;
                 Ok(spec::CommandNode::SetCurrentDatabase {
-                    database: from_ast_object_name(parse_object_name(&db_name)?)?,
+                    database: object_name(&db_name)?,
                 })
             }
             CatType::ListDatabases(x) => {
@@ -1290,18 +1436,14 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::ListTables(x) => {
                 let sc::ListTables { db_name, pattern } = x;
                 Ok(spec::CommandNode::ListTables {
-                    database: db_name
-                        .map(|x| from_ast_object_name(parse_object_name(x.as_str())?))
-                        .transpose()?,
+                    database: db_name.as_deref().map(object_name).transpose()?,
                     pattern,
                 })
             }
             CatType::ListFunctions(x) => {
                 let sc::ListFunctions { db_name, pattern } = x;
                 Ok(spec::CommandNode::ListFunctions {
-                    database: db_name
-                        .map(|x| from_ast_object_name(parse_object_name(x.as_str())?))
-                        .transpose()?,
+                    database: db_name.as_deref().map(object_name).transpose()?,
                     pattern,
                 })
             }
@@ -1310,18 +1452,13 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     table_name,
                     db_name,
                 } = x;
-                let table = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(table_name)
-                    }
-                    None => from_ast_object_name(parse_object_name(table_name.as_str())?)?,
-                };
+                let table = name_in(db_name, table_name)?;
                 Ok(spec::CommandNode::ListColumns { table })
             }
             CatType::GetDatabase(x) => {
                 let sc::GetDatabase { db_name } = x;
                 Ok(spec::CommandNode::GetDatabase {
-                    database: from_ast_object_name(parse_object_name(db_name.as_str())?)?,
+                    database: object_name(&db_name)?,
                 })
             }
             CatType::GetTable(x) => {
@@ -1329,12 +1466,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     table_name,
                     db_name,
                 } = x;
-                let table = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(table_name)
-                    }
-                    None => from_ast_object_name(parse_object_name(table_name.as_str())?)?,
-                };
+                let table = name_in(db_name, table_name)?;
                 Ok(spec::CommandNode::GetTable { table })
             }
             CatType::GetFunction(x) => {
@@ -1343,9 +1475,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     db_name,
                 } = x;
                 let function = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(function_name)
-                    }
+                    Some(x) => object_name(&x)?.child(function_name),
                     None => spec::ObjectName::bare(function_name),
                 };
                 Ok(spec::CommandNode::GetFunction { function })
@@ -1353,7 +1483,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::DatabaseExists(x) => {
                 let sc::DatabaseExists { db_name } = x;
                 Ok(spec::CommandNode::DatabaseExists {
-                    database: from_ast_object_name(parse_object_name(db_name.as_str())?)?,
+                    database: object_name(&db_name)?,
                 })
             }
             CatType::TableExists(x) => {
@@ -1361,12 +1491,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     table_name,
                     db_name,
                 } = x;
-                let table = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(table_name)
-                    }
-                    None => from_ast_object_name(parse_object_name(table_name.as_str())?)?,
-                };
+                let table = name_in(db_name, table_name)?;
                 Ok(spec::CommandNode::TableExists { table })
             }
             CatType::FunctionExists(x) => {
@@ -1374,12 +1499,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     function_name,
                     db_name,
                 } = x;
-                let function = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(function_name)
-                    }
-                    None => from_ast_object_name(parse_object_name(function_name.as_str())?)?,
-                };
+                let function = name_in(db_name, function_name)?;
                 Ok(spec::CommandNode::FunctionExists { function })
             }
             CatType::CreateExternalTable(x) => {
@@ -1399,7 +1519,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     .map(table_column_definition_from_field)
                     .collect();
                 Ok(spec::CommandNode::CreateTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                     definition: spec::TableDefinition {
                         external: true,
                         columns,
@@ -1437,7 +1557,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     .map(table_column_definition_from_field)
                     .collect();
                 Ok(spec::CommandNode::CreateTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                     definition: spec::TableDefinition {
                         external: false,
                         columns,
@@ -1461,7 +1581,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                 Ok(spec::CommandNode::DropTemporaryView {
                     view: view_name.into(),
                     is_global: false,
-                    if_exists: false,
+                    if_exists: true,
                 })
             }
             CatType::DropGlobalTempView(x) => {
@@ -1475,13 +1595,14 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::RecoverPartitions(x) => {
                 let sc::RecoverPartitions { table_name } = x;
                 Ok(spec::CommandNode::RecoverPartitions {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
+                    statement: "recoverPartitions()".to_string(),
                 })
             }
             CatType::IsCached(x) => {
                 let sc::IsCached { table_name } = x;
                 Ok(spec::CommandNode::IsCached {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                 })
             }
             CatType::CacheTable(x) => {
@@ -1492,7 +1613,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                 let storage_level: Option<spec::StorageLevel> =
                     storage_level.map(|s| s.try_into()).transpose()?;
                 Ok(spec::CommandNode::CacheTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                     lazy: false,
                     storage_level,
                     query: None,
@@ -1501,7 +1622,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::UncacheTable(x) => {
                 let sc::UncacheTable { table_name } = x;
                 Ok(spec::CommandNode::UncacheTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                     if_exists: false,
                 })
             }
@@ -1512,7 +1633,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::RefreshTable(x) => {
                 let sc::RefreshTable { table_name } = x;
                 Ok(spec::CommandNode::RefreshTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                 })
             }
             CatType::RefreshByPath(x) => {
@@ -1533,26 +1654,111 @@ impl TryFrom<Catalog> for spec::CommandNode {
                 let sc::ListCatalogs { pattern } = x;
                 Ok(spec::CommandNode::ListCatalogs { pattern })
             }
-            CatType::DropTable(_) => Err(SparkError::unsupported("drop table")),
-            CatType::DropView(_) => Err(SparkError::unsupported("drop view")),
-            CatType::CreateDatabase(_) => Err(SparkError::unsupported("create database")),
-            CatType::DropDatabase(_) => Err(SparkError::unsupported("drop database")),
-            CatType::ListPartitions(_) => Err(SparkError::unsupported("list partitions")),
+            CatType::DropTable(x) => {
+                let sc::DropTable {
+                    table_name,
+                    if_exists,
+                    purge,
+                } = x;
+                Ok(spec::CommandNode::DropTable {
+                    table: object_name(&table_name)?,
+                    if_exists,
+                    purge,
+                })
+            }
+            CatType::DropView(x) => {
+                let sc::DropView {
+                    view_name,
+                    if_exists,
+                } = x;
+                Ok(spec::CommandNode::DropView {
+                    view: object_name(&view_name)?,
+                    if_exists,
+                })
+            }
+            CatType::CreateDatabase(x) => {
+                let sc::CreateDatabase {
+                    db_name,
+                    if_not_exists,
+                    mut properties,
+                } = x;
+                // Spark keeps these two apart from the properties, as `CREATE DATABASE` does.
+                let comment = properties.remove("comment");
+                let location = properties.remove("location");
+                Ok(spec::CommandNode::CreateDatabase {
+                    database: object_name(&db_name)?,
+                    definition: spec::DatabaseDefinition {
+                        if_not_exists,
+                        comment,
+                        location,
+                        properties: properties.into_iter().collect(),
+                    },
+                })
+            }
+            CatType::DropDatabase(x) => {
+                let sc::DropDatabase {
+                    db_name,
+                    if_exists,
+                    cascade,
+                } = x;
+                Ok(spec::CommandNode::DropDatabase {
+                    database: object_name(&db_name)?,
+                    if_exists,
+                    cascade,
+                })
+            }
+            CatType::ListPartitions(x) => {
+                let sc::ListPartitions { table_name } = x;
+                Ok(spec::CommandNode::ShowPartitions {
+                    table: object_name(&table_name)?,
+                    partition: vec![],
+                })
+            }
             CatType::ListViews(x) => {
                 let sc::ListViews { db_name, pattern } = x;
                 Ok(spec::CommandNode::ListViews {
-                    database: db_name
-                        .map(|x| from_ast_object_name(parse_object_name(x.as_str())?))
-                        .transpose()?,
+                    database: db_name.as_deref().map(object_name).transpose()?,
                     pattern,
                 })
             }
-            CatType::GetTableProperties(_) => Err(SparkError::unsupported("get table properties")),
-            CatType::GetCreateTableString(_) => {
-                Err(SparkError::unsupported("get create table string"))
+            CatType::GetTableProperties(x) => {
+                let sc::GetTableProperties { table_name } = x;
+                Ok(spec::CommandNode::ShowTableProperties {
+                    table: object_name(&table_name)?,
+                    property: None,
+                })
             }
-            CatType::TruncateTable(_) => Err(SparkError::unsupported("truncate table")),
-            CatType::AnalyzeTable(_) => Err(SparkError::unsupported("analyze table")),
+            CatType::GetCreateTableString(x) => {
+                let sc::GetCreateTableString {
+                    table_name,
+                    as_serde,
+                } = x;
+                if as_serde {
+                    return Err(SparkError::unsupported("SHOW CREATE TABLE ... AS SERDE"));
+                }
+                Ok(spec::CommandNode::ShowCreateTable {
+                    table: object_name(&table_name)?,
+                })
+            }
+            CatType::TruncateTable(x) => {
+                let sc::TruncateTable { table_name } = x;
+                Ok(spec::CommandNode::TruncateTable {
+                    table: object_name(&table_name)?,
+                })
+            }
+            CatType::AnalyzeTable(x) => {
+                let sc::AnalyzeTable {
+                    table_name,
+                    no_scan,
+                } = x;
+                Ok(spec::CommandNode::AnalyzeTable {
+                    table: object_name(&table_name)?,
+                    partition: vec![],
+                    for_columns: false,
+                    columns: vec![],
+                    no_scan,
+                })
+            }
         }
     }
 }
@@ -1656,7 +1862,7 @@ impl TryFrom<WriteOperation> for spec::Write {
                     table_name,
                     save_method,
                 } = table;
-                let table = from_ast_object_name(parse_object_name(table_name.as_str())?)?;
+                let table = object_name(&table_name)?;
                 let save_method = TableSaveMethod::try_from(save_method).required("save method")?;
                 let save_method = match save_method {
                     TableSaveMethod::Unspecified => {
@@ -1705,7 +1911,7 @@ impl TryFrom<WriteOperationV2> for spec::WriteTo {
             return Err(SparkError::unsupported("write schema evolution"));
         }
         let input = input.required("input")?.try_into()?;
-        let table = from_ast_object_name(parse_object_name(table_name.as_str())?)?;
+        let table = object_name(&table_name)?;
         let partitioning_columns = partitioning_columns
             .into_iter()
             .map(|x| x.try_into())
@@ -1759,7 +1965,7 @@ impl TryFrom<CreateDataFrameViewCommand> for spec::CommandNode {
             is_global,
             replace,
         } = command;
-        let name = from_ast_object_name(parse_object_name(&name)?)?;
+        let name = object_name(&name)?;
         let view = match name.parts() {
             [view] => view.clone(),
             _ => {
@@ -1951,7 +2157,7 @@ impl TryFrom<MergeIntoTableCommand> for spec::CommandNode {
             not_matched_by_source_actions,
             with_schema_evolution,
         } = command;
-        let target = from_ast_object_name(parse_object_name(target_table_name.as_str())?)?;
+        let target = object_name(&target_table_name)?;
         let source_table_plan = source_table_plan.required("source table plan")?;
         let merge_condition = merge_condition.required("merge condition")?;
         let source = spec::MergeSource::Query {

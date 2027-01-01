@@ -10,6 +10,7 @@ use datafusion_expr::expr::WindowFunctionParams;
 use datafusion_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Union, WindowFrame, WindowFunctionDefinition, expr,
 };
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec;
 use lakeserve_common::spec::SPARK_INTERVAL_METADATA_KEY;
 use lakeserve_common::stack::check_depth;
@@ -18,11 +19,26 @@ use lakeserve_logical_optimizer::type_coercion::{TypeCoercion, with_names_of};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::{Widening, cast_implicitly, common_type, with_units_of};
+use crate::resolver::expression::{
+    Widening, cast_implicitly, check_distinct_columns, common_type, with_units_of,
+};
 use crate::resolver::query::recursion::with_nullable_values;
 use crate::resolver::state::PlanResolverState;
 
 /// Whether two columns are of one type, with the same units if it is an interval.
+/// The error of inputs of a set operation that differ in their number of columns.
+pub(super) fn column_count_mismatch(operation: &str, left: usize, right: usize) -> PlanError {
+    PlanError::analysis(condition_message(
+        "NUM_COLUMNS_MISMATCH",
+        &[
+            ("operator", operation),
+            ("firstNumColumns", &left.to_string()),
+            ("invalidOrdinalNum", "second"),
+            ("invalidNumColumns", &right.to_string()),
+        ],
+    ))
+}
+
 fn same_type(left: &Field, right: &Field) -> bool {
     let units = |field: &Field| field.metadata().get(SPARK_INTERVAL_METADATA_KEY).cloned();
     left.data_type() == right.data_type() && units(left) == units(right)
@@ -234,7 +250,10 @@ impl PlanResolver<'_> {
                 } else {
                     (left, right)
                 };
-                let (left, right) = self.unify_set_operation_inputs(left, right)?;
+                let (left, right) = self.unify_set_operation_inputs("UNION", left, right)?;
+                if !is_all {
+                    check_distinct_columns(&left.schema().columns(), left.schema(), state)?;
+                }
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
@@ -251,6 +270,7 @@ impl PlanResolver<'_> {
             SetOpType::Except | SetOpType::Intersect => {
                 // Set equality and multiplicity apply to coerced values. In
                 // particular, distinct integers may become the same float.
+                check_distinct_columns(&left.schema().columns(), left.schema(), state)?;
                 let config = self.ctx.state();
                 let left = TypeCoercion::new().analyze(left, config.config_options())?;
                 let right = TypeCoercion::new().analyze(right, config.config_options())?;
@@ -259,7 +279,11 @@ impl PlanResolver<'_> {
                 } else {
                     JoinType::LeftAnti
                 };
-                let (left, right) = self.unify_set_operation_inputs(left, right)?;
+                let operation = match set_op_type {
+                    SetOpType::Intersect => "INTERSECT",
+                    _ => "EXCEPT",
+                };
+                let (left, right) = self.unify_set_operation_inputs(operation, left, right)?;
 
                 let mut join_keys = left
                     .schema()
@@ -436,7 +460,7 @@ impl PlanResolver<'_> {
                 _ => Arc::new(union(std::mem::take(&mut open))?),
             };
             let (left, right) =
-                self.unify_set_operation_inputs(Arc::unwrap_or_clone(left), input)?;
+                self.unify_set_operation_inputs("UNION", Arc::unwrap_or_clone(left), input)?;
             open = vec![Arc::new(union(vec![Arc::new(left), Arc::new(right)])?)];
         }
         match open.len() {
@@ -448,10 +472,11 @@ impl PlanResolver<'_> {
     /// Casts the columns of the inputs of a set operation to their common types.
     fn unify_set_operation_inputs(
         &self,
+        operation: &str,
         left: LogicalPlan,
         right: LogicalPlan,
     ) -> PlanResult<(LogicalPlan, LogicalPlan)> {
-        let types = self.set_operation_types(left.schema(), right.schema())?;
+        let types = self.set_operation_types(operation, left.schema(), right.schema())?;
         Ok((
             self.cast_set_operation_input(left, &types)?,
             self.cast_set_operation_input(right, &types)?,
@@ -459,19 +484,15 @@ impl PlanResolver<'_> {
     }
 
     /// The types of the columns of a set operation.
-    pub(super) fn set_operation_types(
+    fn set_operation_types(
         &self,
+        operation: &str,
         left: &DFSchema,
         right: &DFSchema,
     ) -> PlanResult<Vec<Field>> {
         let (left, right) = (left.fields(), right.fields());
         if left.len() != right.len() {
-            return Err(PlanError::analysis(format!(
-                "[NUM_COLUMNS_MISMATCH] a set operation has inputs with the same number of \
-                 columns, but the first input has {} columns and the second input has {} columns",
-                left.len(),
-                right.len()
-            )));
+            return Err(column_count_mismatch(operation, left.len(), right.len()));
         }
         left.iter()
             .zip(right)

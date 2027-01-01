@@ -29,6 +29,7 @@ use lakeserve_function::scalar::datetime::spark_make_time::SparkMakeTime;
 use lakeserve_function::scalar::datetime::spark_make_timestamp_ntz::SparkMakeTimestampNtz;
 use lakeserve_function::scalar::datetime::spark_make_ym_interval::SparkMakeYmInterval;
 use lakeserve_function::scalar::datetime::spark_next_day::SparkNextDay;
+use lakeserve_function::scalar::datetime::spark_session_window::SparkSessionWindow;
 use lakeserve_function::scalar::datetime::spark_time::SparkTime;
 use lakeserve_function::scalar::datetime::spark_time_bucket::{BucketSize, SparkTimeBucket};
 use lakeserve_function::scalar::datetime::spark_time_diff::SparkTimeDiff;
@@ -46,6 +47,7 @@ use lakeserve_function::scalar::datetime::timestamp_cast::{
 use lakeserve_function::scalar::datetime::timestamp_now::TimestampNow;
 use lakeserve_function::scalar::explode::{Explode, ExplodeKind};
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_sql_analyzer::literal::interval::IntervalValue;
 use lakeserve_sql_analyzer::parser::parse_interval;
 
@@ -61,6 +63,9 @@ use crate::function::datetime_utils::{
 };
 
 fn integer_part(expr: Expr, part: &str) -> Expr {
+    if matches!(expr, Expr::Literal(ScalarValue::Null, _)) {
+        return lit(ScalarValue::Int32(None));
+    }
     cast(
         expr_fn::date_part(lit(part.to_uppercase()), expr),
         DataType::Int32,
@@ -401,15 +406,25 @@ fn dateadd(input: ScalarFunctionInput, function_name: &str) -> PlanResult<Expr> 
     }
 }
 
-fn make_date(year: Expr, month: Expr, day: Expr) -> Expr {
-    match (&year, &month, &day) {
-        (Expr::Literal(ScalarValue::Null, metadata), _, _)
-        | (_, Expr::Literal(ScalarValue::Null, metadata), _)
-        | (_, _, Expr::Literal(ScalarValue::Null, metadata)) => {
-            Expr::Literal(ScalarValue::Date32(None), metadata.clone())
-        }
-        _ => expr_fn::make_date(year, month, day),
+/// Spark's `make_date`. A date that does not exist is an error, or NULL without ANSI mode.
+fn make_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let (year, month, day) = input.arguments.three()?;
+    if let Some(Expr::Literal(_, metadata)) = [&year, &month, &day]
+        .into_iter()
+        .find(|argument| matches!(argument, Expr::Literal(ScalarValue::Null, _)))
+    {
+        return Ok(Expr::Literal(ScalarValue::Date32(None), metadata.clone()));
     }
+    let [year, month, day] = [year, month, day].map(|part| cast(part, DataType::Int32));
+    if input.function_context.plan_config.ansi_mode {
+        return Ok(expr_fn::make_date(year, month, day));
+    }
+    let midnight = [lit(0), lit(0), lit(0)];
+    let parts = [year, month, day].into_iter().chain(midnight).collect();
+    Ok(cast(
+        ScalarUDF::from(SparkMakeTimestampNtz::new(true)).call(parts),
+        DataType::Date32,
+    ))
 }
 
 /// Days between two dates, an INT as Spark's `DateDiff` gives.
@@ -531,6 +546,7 @@ fn timestampdiff_fixed_unit(unit: &str, start: Expr, end: Expr) -> Expr {
         DataType::Int64,
     );
     let divisor = match unit {
+        "MILLISECOND" => 1_000i64,
         "SECOND" => 1_000_000i64,
         "MINUTE" => 60_000_000i64,
         "HOUR" => 3_600_000_000i64,
@@ -566,7 +582,8 @@ fn datediff(input: ScalarFunctionInput) -> PlanResult<Expr> {
             };
             match unit_str.as_str() {
                 // Spark counts every unit between the wall-clock times in the session time zone.
-                "DAY" | "MONTH" | "YEAR" | "QUARTER" | "HOUR" | "MINUTE" | "SECOND" | "WEEK" => {
+                "DAY" | "MONTH" | "YEAR" | "QUARTER" | "HOUR" | "MINUTE" | "SECOND"
+                | "MILLISECOND" | "MICROSECOND" | "WEEK" => {
                     // The session time zone as configured, which `ConvertTz` reads like Spark. The
                     // label would read an offset with seconds as UTC.
                     let session_timezone = &function_context.plan_config.session_timezone;
@@ -604,14 +621,13 @@ fn datediff(input: ScalarFunctionInput) -> PlanResult<Expr> {
                     let same_offset = is_fixed_offset && is_ltz(&start) && is_ltz(&end);
                     match unit_str.as_str() {
                         "DAY" => Ok(timestamp_day_diff(local(start)?, local(end)?)),
-                        "HOUR" | "MINUTE" | "SECOND" | "WEEK" if same_offset => {
+                        "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND" | "WEEK" => {
+                            let (start, end) = match same_offset {
+                                true => (start, end),
+                                false => (local(start)?, local(end)?),
+                            };
                             Ok(timestampdiff_fixed_unit(&unit_str, start, end))
                         }
-                        "HOUR" | "MINUTE" | "SECOND" | "WEEK" => Ok(timestampdiff_fixed_unit(
-                            &unit_str,
-                            local(start)?,
-                            local(end)?,
-                        )),
                         _ => timestampdiff_calendar_unit(&unit_str, local(start)?, local(end)?),
                     }
                 }
@@ -691,7 +707,12 @@ fn parse_date(input: ScalarFunctionInput, null_on_error: bool) -> PlanResult<Exp
         // If format is not supplied, the function is a synonym for cast(expr AS DATE).
         let expr = input.arguments[0].clone();
         let data_type = expr.get_type(input.function_context.schema)?;
-        if data_type.is_string() {
+        if data_type.is_string() || data_type.is_numeric() || data_type == DataType::Boolean {
+            let expr = if data_type.is_string() {
+                expr
+            } else {
+                cast(expr, DataType::Utf8)
+            };
             Ok(ScalarUDF::from(SparkDate::new(null_on_error)).call(vec![expr]))
         } else {
             Ok(cast(expr, DataType::Date32))
@@ -884,8 +905,19 @@ fn timestamp_with_try(
         Some(input.function_context.plan_config.session_timezone.clone())
     };
     if input.arguments.len() == 1 {
+        let expr_type = input.arguments[0].get_type(input.function_context.schema)?;
+        // Spark counts the seconds of a number for a TIMESTAMP, and reads another number or a
+        // BOOLEAN as a string.
+        if expr_type.is_numeric() && !timestamp_ntz {
+            return Ok(cast(timestamp_seconds(input)?, data_type));
+        }
         let expr = input.arguments.one()?;
-        let expr_type = expr.get_type(input.function_context.schema)?;
+        let is_text = expr_type.is_numeric() || expr_type == DataType::Boolean;
+        let (expr, expr_type) = if is_text {
+            (cast(expr, DataType::Utf8), DataType::Utf8)
+        } else {
+            (expr, expr_type)
+        };
         if matches!(
             expr_type,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -1387,6 +1419,7 @@ fn make_timestamp_ntz(args: Vec<Expr>, is_try: bool) -> PlanResult<Expr> {
 
 fn make_timestamp(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
     let session_tz = &input.function_context.plan_config.session_timezone;
+    let is_try = is_try || !input.function_context.plan_config.ansi_mode;
     let mut args = input.arguments;
     if args.len() == 1 {
         args.push(lit(ScalarValue::Time64Microsecond(Some(0))));
@@ -1449,6 +1482,9 @@ fn weekday(date: Expr) -> Expr {
 }
 
 fn date_part(part: Expr, date: Expr) -> Expr {
+    if matches!(&part, Expr::Literal(name, _) if name.is_null()) {
+        return lit(ScalarValue::Float64(None));
+    }
     if let Expr::Literal(name, _) = &part
         && let Some(name) = name.try_as_str().flatten()
     {
@@ -1659,9 +1695,10 @@ fn parse_window_spec(args: &[Expr]) -> PlanResult<WindowSpec> {
     })
 }
 
-/// The `window` struct field type: a microsecond timestamp (non-timestamp inputs
+/// The struct field type of a time window: a microsecond timestamp (non-timestamp inputs
 /// are cast, matching Spark's cast of the time column to `TimestampType`).
 fn window_field_type(
+    function: &str,
     time_type: &DataType,
     session_tz: &std::sync::Arc<str>,
 ) -> PlanResult<DataType> {
@@ -1678,7 +1715,7 @@ fn window_field_type(
         }
         other => {
             return Err(PlanError::invalid(format!(
-                "window requires a timestamp time column, got {other:?}"
+                "{function} requires a timestamp time column, got {other:?}"
             )));
         }
     })
@@ -1696,7 +1733,7 @@ fn window(input: ScalarFunctionInput) -> PlanResult<Expr> {
         .into_iter()
         .next()
         .ok_or_else(|| PlanError::internal("window missing time column"))?;
-    let field_type = window_field_type(&time.get_type(schema)?, &session_tz)?;
+    let field_type = window_field_type("window", &time.get_type(schema)?, &session_tz)?;
     let time_ts = cast(time, field_type);
     let buckets = ScalarUDF::from(SparkWindowBuckets::new(
         spec.window_duration,
@@ -1705,6 +1742,33 @@ fn window(input: ScalarFunctionInput) -> PlanResult<Expr> {
     ))
     .call(vec![time_ts]);
     Ok(ScalarUDF::from(Explode::new(ExplodeKind::Explode)).call(vec![buckets]))
+}
+
+/// The Spark `session_window` function: the window of each row alone, from its time to the end of its
+/// gap. An aggregate that groups by it merges the windows that touch into sessions.
+fn session_window(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let config = &input.function_context.plan_config;
+    let schema = input.function_context.schema;
+    let (time, gap) = input.arguments.two()?;
+    let session_timezone = &config.session_timezone;
+    let time_type = window_field_type("session_window", &time.get_type(schema)?, session_timezone)?;
+    let time = cast(time, time_type);
+    let calendar_interval = DataType::Interval(IntervalUnit::MonthDayNano);
+    let gap = match gap.get_type(schema)? {
+        gap_type if gap_type == calendar_interval => gap,
+        // A string that is not an interval is NULL, with ANSI mode too, and leaves no session.
+        gap_type if gap_type.is_string() || gap_type.is_null() => {
+            SparkCast::cast(gap, &gap_type, &calendar_interval, SparkCastMode::Null)?
+        }
+        gap_type => {
+            return Err(PlanError::AnalysisError(format!(
+                "Gap duration expression used in session window must be a calendar interval, but got {gap_type}."
+            )));
+        }
+    };
+    let end = add_interval_in_session_timezone(time.clone(), gap, false, session_timezone, false);
+    let window = ScalarUDF::from(SparkSessionWindow::new()).call(vec![time, end]);
+    Ok(ScalarUDF::from(Explode::new(ExplodeKind::Explode)).call(vec![window]))
 }
 
 /// The Spark `window_time` function: the event-time of a time window, defined as
@@ -1776,14 +1840,18 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
                     // Spark formats a TIMESTAMP: a TIMESTAMP_NTZ is one in the session time zone,
                     // so a local time that the zone skips moves past the gap.
                     let mut arguments = input.arguments;
-                    if let Ok(DataType::Timestamp(_, None)) =
-                        arguments[0].get_type(input.function_context.schema)
-                    {
-                        arguments[0] = cast_timestamp_ntz_to_ltz(
-                            arguments[0].clone(),
-                            &input.function_context.plan_config.session_timezone_label(),
-                            false,
-                        );
+                    match arguments[0].get_type(input.function_context.schema) {
+                        Ok(DataType::Timestamp(_, None)) => {
+                            arguments[0] = cast_timestamp_ntz_to_ltz(
+                                arguments[0].clone(),
+                                &input.function_context.plan_config.session_timezone_label(),
+                                false,
+                            );
+                        }
+                        Ok(DataType::Null) => {
+                            arguments[0] = cast(arguments[0].clone(), DataType::Date32);
+                        }
+                        _ => {}
                     }
                     Ok(date_format_with_args(arguments, timezone.to_string()))
                 }
@@ -1814,7 +1882,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             "localtimestamp",
             F::custom(current_localtimestamp_microseconds),
         ),
-        ("make_date", F::ternary(make_date)),
+        ("make_date", F::custom(make_date)),
         ("make_dt_interval", F::udf(SparkMakeDtInterval::new())),
         ("make_interval", F::udf(SparkMakeInterval::new())),
         ("make_time", F::udf(SparkMakeTime::new())),
@@ -1828,13 +1896,18 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
                 make_timestamp_ltz(
                     input.arguments,
                     &input.function_context.plan_config.session_timezone,
-                    false,
+                    !input.function_context.plan_config.ansi_mode,
                 )
             }),
         ),
         (
             "make_timestamp_ntz",
-            F::custom(|input| make_timestamp_ntz(input.arguments, false)),
+            F::custom(|input| {
+                make_timestamp_ntz(
+                    input.arguments,
+                    !input.function_context.plan_config.ansi_mode,
+                )
+            }),
         ),
         ("make_ym_interval", F::udf(SparkMakeYmInterval::new())),
         ("minute", of_timestamp(|arg| integer_part(arg, "MINUTE"))),
@@ -1943,6 +2016,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
                 try_to_timestamp(input, timestamp_ntz)
             }),
         ),
+        ("timediff", F::custom(datediff)),
         ("time_diff", F::udf(SparkTimeDiff::new())),
         ("time_trunc", F::udf(SparkTimeTrunc::new())),
         (
@@ -1964,6 +2038,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             "weekofyear",
             F::custom(|input| Ok(cast(date_to_char(input, "%V")?, DataType::Int32))),
         ),
+        ("session_window", F::custom(session_window)),
         ("window", F::custom(window)),
         ("window_time", F::custom(window_time)),
         ("year", F::udf(SparkYear::new())),

@@ -4,6 +4,7 @@ use datafusion_common::arrow::datatypes::Schema;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DFSchema, TableReference};
 use datafusion_expr::{Expr, LogicalPlan, Projection, SubqueryAlias};
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec;
 use lakeserve_sql_analyzer::query::AUTO_GENERATED_SUBQUERY_NAME;
 
@@ -27,10 +28,9 @@ impl PlanResolver<'_> {
             .schema()
             .iter()
             .map(|(qualifier, field)| {
-                Ok((
-                    state.get_field_info(field.name())?.is_hidden(),
-                    qualifier.cloned(),
-                ))
+                let info = state.get_field_info(field.name())?;
+                // The alias names the metadata columns of a table as its others.
+                Ok((info.is_hidden() && !info.is_metadata(), qualifier.cloned()))
             })
             .collect::<PlanResult<Vec<_>>>()?;
         let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
@@ -68,10 +68,10 @@ impl PlanResolver<'_> {
         columns: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
         let input = if columns.is_empty() {
-            input
+            self.resolve_query_plan_with_metadata(input, state).await?
         } else {
+            let input = self.resolve_query_plan(input, state).await?;
             Self::rename_query_output(input, columns, state)?
         };
         let alias = TableReference::Bare {
@@ -172,10 +172,12 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         let schema = input.schema();
         if columns.len() != schema.fields().len() {
-            return Err(PlanError::invalid(format!(
-                "number of column names ({}) does not match number of columns ({})",
-                columns.len(),
-                schema.fields().len()
+            return Err(PlanError::analysis(condition_message(
+                "ASSIGNMENT_ARITY_MISMATCH",
+                &[
+                    ("numTarget", &schema.fields().len().to_string()),
+                    ("numExpr", &columns.len().to_string()),
+                ],
             )));
         }
         let expr = schema

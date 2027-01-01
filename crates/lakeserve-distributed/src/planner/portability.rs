@@ -308,7 +308,7 @@ pub(crate) static OPERATORS: &[Entry] = &[
     immediate(&["BarrierExec"]),
     immediate(&["CatalogCommandExec"]),
     immediate(&["DataSinkExec"]),
-    immediate(&["FileDeleteExec"]),
+    immediate(&["FileReplaceExec"]),
     immediate(&["IcebergCommitExec"]),
     immediate(&["IcebergProcedureExec"]),
     immediate(&["LakeProcedureExec"]),
@@ -318,12 +318,17 @@ pub(crate) static OPERATORS: &[Entry] = &[
     immediate(&["NoopSinkExec"]),
     immediate(&["RemoteCheckpointCommitExec"]),
     immediate(&["RemoteCheckpointWriteExec"]),
+    immediate(&["SessionVariableExec"]),
     // A materialized CTE's scans read the rows that its node keeps in the process that runs it,
     // which runs them all: on a cluster, the runner computes the CTE first and puts its rows in
     // place of its scans. `CteScanExec` is a scan with the CTE's body.
     Entry::new(&["CteScanExec"]).split(Split::InProcess),
     Entry::new(&["MaterializedCteExec"]).split(Split::InProcess),
     Entry::new(&["MaterializedCteScanExec"]).split(Split::InProcess),
+    // The observed rows go to the plan of their metrics in the process that runs both, which has
+    // the metrics for the client then.
+    Entry::new(&["ObserveExec"]).split(Split::InProcess),
+    Entry::new(&["ObservedRowsExec"]).split(Split::InProcess),
     // The capture or replay references one coordinator's live registration
     // and memory reservation. Another process cannot recreate that state.
     Entry::new(&["LiveAggregateExec"])
@@ -395,6 +400,7 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["SerialScalarSubqueryExec"]),
     Entry::new(&["ShowStringExec"]),
     Entry::new(&["SystemTableExec"]),
+    Entry::new(&["TextRowsExec"]),
     Entry::new(&["TransferLeafExec"]),
     Entry::new(&["UnnestExec"]),
     Entry::new(&["WorkTableExec"]),

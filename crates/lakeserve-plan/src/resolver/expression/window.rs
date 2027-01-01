@@ -18,6 +18,7 @@ use crate::function::{
 };
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::ordering::check_window_partition;
 use crate::resolver::function::unsupported_udf;
 use crate::resolver::state::PlanResolverState;
 
@@ -64,7 +65,10 @@ impl PlanResolver<'_> {
             .resolve_expressions(partition_by, schema, state)
             .await?
             .into_iter()
-            .map(|expr| normalize_float_key(expr, schema))
+            .map(|expr| {
+                check_window_partition(&expr, schema)?;
+                normalize_float_key(expr, schema)
+            })
             .collect::<PlanResult<Vec<_>>>()?;
         // Spark treats literals as constants in ORDER BY window definition
         let sorts = self
@@ -216,7 +220,7 @@ impl PlanResolver<'_> {
             argument_display_names.iter().map(|x| x.as_str()).collect(),
             false,
         )?;
-        Ok(NamedExpr::new(vec![name], window))
+        NamedExpr::new(vec![name], window).with_interval_units(schema)
     }
 
     async fn resolve_window_frame(

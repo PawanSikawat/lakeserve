@@ -20,8 +20,7 @@ use lakeserve_source::lakeprocedure::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::arguments::{optional_i64, required_string};
-use super::reachable::optional_bool;
+use super::arguments::{optional_bool, optional_i64, required_string};
 use super::rewrite_data_files::selection_filters;
 use super::snapshot::commit_prepared_operation;
 use super::table::{ProcedureTable, current_metadata_location};
@@ -137,7 +136,7 @@ pub(super) async fn plan(
         );
     }
     let verify = optional_bool(invocation, "verify")?.unwrap_or(false);
-    let case_sensitive = info.read_case_sensitive;
+    let case_sensitive = info.settings.case_sensitive;
     let (table, _) = load_iceberg_read_table(session, info, IcebergReadPurpose::DataScan).await?;
     let metadata = table.metadata();
     let Some(uuid) = metadata

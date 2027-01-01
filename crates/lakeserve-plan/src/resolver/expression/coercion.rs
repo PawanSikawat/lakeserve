@@ -25,6 +25,7 @@ use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 
 use crate::config::PlanConfig;
 use crate::error::{PlanError, PlanResult};
+use crate::resolver::expression::ordering::check_order;
 use crate::resolver::expression::predicate::stringify_non_ansi_expression;
 
 /// What compares the values. Without ANSI mode, Spark's type depends on it.
@@ -77,8 +78,23 @@ impl<'a> Comparison<'a> {
         Self { by, config }
     }
 
+    /// The name of what compares the values.
+    fn name(&self) -> String {
+        match self.by {
+            ComparedBy::Operator(Operator::Eq | Operator::NotEq) => "=".to_string(),
+            ComparedBy::Operator(Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) => {
+                "<=>".to_string()
+            }
+            ComparedBy::Operator(operator) => operator.to_string(),
+            ComparedBy::List => "in".to_string(),
+        }
+    }
+
     /// Casts `values` to the types in which Spark compares them. Returns whether one changed.
-    pub fn coerce(&self, values: &mut [Compared], schemas: &[&DFSchema]) -> Result<bool> {
+    pub fn coerce(&self, values: &mut [Compared], schemas: &[&DFSchema]) -> PlanResult<bool> {
+        for value in values.iter() {
+            check_order(&self.name(), &value.data_type)?;
+        }
         let among_floats = values
             .iter()
             .any(|value| value.data_type == DataType::Float32);
@@ -377,6 +393,17 @@ pub(crate) fn with_units_of(value: Expr, field: Field) -> Expr {
         Expr::Cast(Cast::new_from_field(Box::new(value), Arc::new(field)))
     } else {
         value
+    }
+}
+
+/// `value`, that of a key of a map with these `entries`, with the units of intervals of the map's
+/// values.
+pub(crate) fn with_units_of_value(value: Expr, entries: &Field) -> Expr {
+    match entries.data_type() {
+        DataType::Struct(fields) if fields.len() == 2 => {
+            with_units_of(value, fields[1].as_ref().clone().with_nullable(true))
+        }
+        _ => value,
     }
 }
 

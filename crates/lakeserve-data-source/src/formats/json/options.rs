@@ -1,11 +1,8 @@
-use std::str::FromStr;
-
 use datafusion::catalog::Session;
 use datafusion_common::config::JsonOptions;
-use datafusion_datasource::file_compression_type::FileCompressionType;
 use lakeserve_source::datasource::OptionLayer;
 
-use crate::error::{DataSourceError, DataSourceResult};
+use crate::error::DataSourceResult;
 use crate::options::r#gen::{
     JsonReadOptions, JsonReadPartialOptions, JsonWriteOptions, JsonWritePartialOptions,
 };
@@ -15,8 +12,7 @@ impl BuildPartialOptions<JsonReadPartialOptions> for JsonOptions {
     fn build_partial_options(self) -> DataSourceResult<JsonReadPartialOptions> {
         Ok(JsonReadPartialOptions {
             schema_infer_max_records: self.schema_infer_max_rec,
-            drop_field_if_all_null: None,
-            path_glob_filter: None,
+            ..JsonReadPartialOptions::default()
         })
     }
 }
@@ -25,38 +21,105 @@ impl BuildPartialOptions<JsonWritePartialOptions> for JsonOptions {
     fn build_partial_options(self) -> DataSourceResult<JsonWritePartialOptions> {
         Ok(JsonWritePartialOptions {
             compression: Some(self.compression.to_string()),
+            ..JsonWritePartialOptions::default()
         })
     }
 }
 
 impl JsonReadOptions {
     pub fn into_table_options(self) -> DataSourceResult<JsonOptions> {
-        let JsonReadOptions {
-            schema_infer_max_records,
-            drop_field_if_all_null: _,
-            path_glob_filter: _,
-        } = self;
         Ok(JsonOptions {
-            schema_infer_max_rec: Some(schema_infer_max_records),
+            schema_infer_max_rec: Some(self.schema_infer_max_records),
             ..JsonOptions::default()
         })
+    }
+
+    /// The options that are set for how the text is read, by their names in Spark.
+    pub(super) fn text_options(&self) -> Vec<(String, String)> {
+        let JsonReadOptions {
+            schema_infer_max_records: _,
+            path_glob_filter: _,
+            drop_field_if_all_null,
+            time_zone,
+            primitives_as_string,
+            prefers_decimal,
+            infer_timestamp,
+            allow_comments,
+            allow_unquoted_field_names,
+            allow_single_quotes,
+            allow_numeric_leading_zeros,
+            allow_backslash_escaping_any_character,
+            allow_unquoted_control_chars,
+            allow_non_numeric_numbers,
+            mode,
+            column_name_of_corrupt_record,
+            date_format,
+            timestamp_format,
+            timestamp_ntz_format,
+            multi_line,
+            encoding,
+            line_sep,
+        } = self;
+        let mut options: Vec<_> = [
+            ("timeZone", time_zone),
+            ("primitivesAsString", primitives_as_string),
+            ("prefersDecimal", prefers_decimal),
+            ("inferTimestamp", infer_timestamp),
+            ("allowComments", allow_comments),
+            ("allowUnquotedFieldNames", allow_unquoted_field_names),
+            ("allowSingleQuotes", allow_single_quotes),
+            ("allowNumericLeadingZeros", allow_numeric_leading_zeros),
+            (
+                "allowBackslashEscapingAnyCharacter",
+                allow_backslash_escaping_any_character,
+            ),
+            ("allowUnquotedControlChars", allow_unquoted_control_chars),
+            ("allowNonNumericNumbers", allow_non_numeric_numbers),
+            ("mode", mode),
+            ("columnNameOfCorruptRecord", column_name_of_corrupt_record),
+            ("dateFormat", date_format),
+            ("timestampFormat", timestamp_format),
+            ("timestampNTZFormat", timestamp_ntz_format),
+            ("multiLine", multi_line),
+            ("encoding", encoding),
+            ("lineSep", line_sep),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value.clone()?)))
+        .collect();
+        // Without any of these, the schema does not need them for this one.
+        if *drop_field_if_all_null && !options.is_empty() {
+            options.push(("dropFieldIfAllNull".to_string(), "true".to_string()));
+        }
+        options
     }
 }
 
 impl JsonWriteOptions {
-    pub fn into_table_options(self) -> DataSourceResult<JsonOptions> {
-        let JsonWriteOptions { compression } = self;
-        let compression = FileCompressionType::from_str(&compression)
-            .map_err(|e| DataSourceError::InvalidOption {
-                key: "compression".to_string(),
-                value: compression.to_string(),
-                cause: Some(e.to_string()),
-            })?
-            .into();
-        Ok(JsonOptions {
-            compression,
-            ..JsonOptions::default()
-        })
+    /// The options that say how the text is written, by their names in Spark.
+    pub(super) fn text_options(&self) -> Vec<(String, String)> {
+        let JsonWriteOptions {
+            compression: _,
+            date_format,
+            timestamp_format,
+            timestamp_ntz_format,
+            time_zone,
+            encoding,
+            line_sep,
+            ignore_null_fields,
+        } = self;
+        [
+            ("dateFormat", date_format.clone()),
+            ("timestampFormat", timestamp_format.clone()),
+            ("timestampNTZFormat", timestamp_ntz_format.clone()),
+            ("timeZone", time_zone.clone()),
+            ("encoding", encoding.clone()),
+            ("lineSep", line_sep.clone()),
+            ("ignoreNullFields", Some(ignore_null_fields.to_string())),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value?)))
+        .collect()
     }
 }
 
@@ -119,9 +182,9 @@ mod tests {
 
         let kv = option_list(&[("compression", "bzip2")]);
         let options = JsonWriteOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
             .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.compression, CompressionTypeVariant::BZIP2);
+        assert_eq!(options.compression, "bzip2");
+        assert!(options.ignore_null_fields);
 
         Ok(())
     }
