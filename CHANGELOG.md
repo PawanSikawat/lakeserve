@@ -294,6 +294,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
   these casts returned an unrelated value.
 
+- `make_dt_interval` reaches the whole range of an interval. It was NULL from about 4,000 years on. Out
+  of the range it fails.
+
+- `format_string` takes values of any type: `%s` of a DECIMAL ignored its scale (`1.50` was `150`), and
+  arrays, structs, maps, and NULL in a conversion of another type, failed.
+
+- A condition without columns above an aggregation without groups, such as `HAVING false` or a
+  `WHERE` on a constant column of a subquery, drops its row. The condition filtered what the
+  aggregation reads, so that a count came back as 0.
+
+- An equality beside a null-safe one in a join, such as `a <=> c AND b = d`, no longer matches rows
+  where both sides are NULL. Correlated subqueries plan such joins too.
+
 - Large sorts under a small memory limit fail less often for memory that nothing counted. When the
   server took back what a sort had buffered, the sort went on to write thousands of small files and
   then read them all at once. It now waits until the memory taken from it is written, merges fewer
