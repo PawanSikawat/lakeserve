@@ -324,6 +324,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
   BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
 
+- A name after a map is a key: `m.a` is `m['a']`, also within structs, as in `s.m.a.x`, and in lambda
+  functions. `HAVING` takes a field of an alias, as in
+  `SELECT named_struct('x', max(a)) AS s FROM t HAVING s.x > 1`.
+
 - `mode` accepts BINARY and year-month interval values.
 
 - `coalesce`, `nvl`, `nvl2`, `VALUES`, the default of `lag` and `lead`, `concat`, `map_concat`,
