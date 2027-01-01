@@ -809,6 +809,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
 
+- `FROM source INSERT INTO a SELECT ... INSERT INTO b SELECT ...`, which inserts into several tables,
+  each with its own `SELECT` and `WHERE` of the source. It was a syntax error.
+
 - `CREATE TABLE t LIKE source`, which copies the columns, partitioning and format of a table, or the
   columns of a view. It was rejected as not implemented.
 
