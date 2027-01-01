@@ -860,6 +860,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   a partition's small files outrun maintenance. New settings `insert.interval_ms`,
   `insert.commit_size` and `insert.buffer_size`, and `lakeserve_insert_*` metrics. See
   [inserting rows](docs/ingest.md).
+- `CACHE TABLE`, `UNCACHE TABLE` and `CLEAR CACHE` run, and so do the methods `cacheTable`,
+  `uncacheTable`, `clearCache` and `isCached` of `spark.catalog`. They have no effect on reads, as the
+  server decides what it holds in memory. `CACHE TABLE name AS query` creates a temporary view.
+
 - Background table maintenance (Experimental). A coordinator with `maintenance.enabled` maintains
   the Iceberg tables that set `lakeserve.maintenance.enabled`: it merges their small data files,
   partition by partition, with a merge selector after ClickHouse's that bounds how often a byte
