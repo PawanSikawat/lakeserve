@@ -114,6 +114,7 @@ mod tests {
     mod map_fields;
     mod materialize_index;
     mod math_edges;
+    mod merge_names;
     mod merge_on_read;
     mod metadata_cleanup;
     mod metadata_columns;
