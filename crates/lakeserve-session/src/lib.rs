@@ -121,6 +121,7 @@ mod tests {
     mod percentile_frequency;
     mod pipe_syntax;
 
+    mod missing_paths;
     mod overlay;
     mod pandas_functions;
     mod partition_types;
