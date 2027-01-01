@@ -62,8 +62,6 @@ const UNSUPPORTED_SPARK_FUNCTION_NAMES: &[&str] = &[
     "reflect",
     "schema_of_avro",
     "schema_of_xml",
-    "st_setsrid",
-    "st_srid",
     "to_avro",
     "to_protobuf",
     "try_reflect",
