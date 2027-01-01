@@ -271,6 +271,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   grouping are planned with all its groups. They were planned as if it had only the few that could
   be among the first ten.
 
+- A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
+  outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
+  ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
+  them convert as other values do too, and fail with the same errors or give NULL under `try_cast`.
+
+- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
+  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
+  these casts returned an unrelated value.
+
 - Large sorts under a small memory limit fail less often for memory that nothing counted. When the
   server took back what a sort had buffered, the sort went on to write thousands of small files and
   then read them all at once. It now waits until the memory taken from it is written, merges fewer
@@ -736,6 +745,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   one node and on a cluster. `MAX RECURSION LEVEL n`, `spark.sql.cteRecursionLevelLimit` (100) and
   `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects
   fail with its error classes. These queries were rejected as not implemented.
+
+- Numbers and strings can be cast to every type of interval, as in `CAST('1 2:3:4.5' AS INTERVAL DAY
+  TO SECOND)`, `CAST(90 AS INTERVAL MINUTE)` or `CAST('1-2' AS INTERVAL YEAR TO MONTH)`.
 
 - Scans of local Parquet files that a text index, equality index or page statistics narrow to some
   rows now keep the [decoded columns](docs/monitoring.md#decoded-parquet-batches) they read, as full

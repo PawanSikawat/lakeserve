@@ -40,6 +40,7 @@ mod tests {
     mod batch_shapes;
     mod case_nullability;
     mod cast_functions;
+    mod casts_of_nested_values;
     mod column_groups;
     mod computed_nans;
     mod constant_lambdas;
@@ -75,9 +76,8 @@ mod tests {
     mod merge_on_read;
     mod metadata_cleanup;
 
-    mod pipe_syntax;
-
     mod percentile_frequency;
+    mod pipe_syntax;
 
     mod overlay;
 
