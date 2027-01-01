@@ -121,6 +121,7 @@ mod tests {
     mod pipe_syntax;
 
     mod overlay;
+    mod pandas_functions;
     mod partition_types;
     mod partitions;
 
