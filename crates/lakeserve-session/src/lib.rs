@@ -40,6 +40,7 @@ mod tests {
 
     mod altered_views;
     mod batch_shapes;
+    mod branch_writes;
     mod cache_table;
     mod case_nullability;
     mod cast_functions;
