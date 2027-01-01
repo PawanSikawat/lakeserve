@@ -425,6 +425,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
   BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
 
+- Over Spark Connect, `spark.sql` of a command that only has an effect, such as `CREATE TABLE`,
+  `INSERT` or `DROP VIEW`, returns a DataFrame without columns and rows, as in Spark. It had a row
+  with `true`, and after a write to a Parquet, CSV or JSON table `collect()` and `show()` failed, as
+  PySpark cannot read the unsigned number of rows that it held.
+- `SHOW TABLES` and `SHOW TABLE EXTENDED` name their first column `namespace`, as Spark does, instead
+  of `database`.
+
 - A name after a map is a key: `m.a` is `m['a']`, also within structs, as in `s.m.a.x`, and in lambda
   functions. `HAVING` takes a field of an alias, as in
   `SELECT named_struct('x', max(a)) AS s FROM t HAVING s.x > 1`.
