@@ -117,6 +117,7 @@ mod tests {
 
     mod modes;
 
+    mod partition_overwrite;
     mod pivoting;
     mod pivots_after_aliases;
     mod plan_approval;
