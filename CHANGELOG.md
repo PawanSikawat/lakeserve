@@ -265,6 +265,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `lakeserve install --data-dir DIR` with a relative `DIR` writes its absolute path into the
+  service. The service starts in another directory (`/` under launchd, the home directory under
+  systemd), so it used another data directory, without the tables or the password, or failed at
+  every start.
+
 - `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
   refuses `DISTINCT`, as Spark does, which it ignored.
 
