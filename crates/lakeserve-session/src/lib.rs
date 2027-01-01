@@ -66,6 +66,8 @@ mod tests {
     mod generators_over_aggregates;
     mod grouping_sets;
     mod hexadecimal_numbers;
+
+    mod having_conditions;
     mod insert;
     mod insert_into_several_tables;
     mod insert_partition;
@@ -73,6 +75,8 @@ mod tests {
     mod kept_plans;
     mod lateral_joins;
     mod lateral_views;
+
+    mod listed_grouping_sets;
     mod listing_reads;
     mod local_drop;
     mod map_fields;
@@ -82,6 +86,7 @@ mod tests {
     mod metadata_cleanup;
     mod metadata_tables;
 
+    mod ordered_aggregates_over_windows;
     mod percentile_frequency;
     mod pipe_syntax;
 
