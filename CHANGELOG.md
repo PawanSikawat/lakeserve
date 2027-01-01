@@ -364,6 +364,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `EXPLAIN CODEGEN` shows: of 1,000 temporary views, each of which reads the one before, that took
   1 GB.
 
+- The table function `range` takes strings and any numbers, which it converts to BIGINT, and returns
+  all rows of a range that ends near the greatest BIGINT.
+
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
 - A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
