@@ -41,6 +41,7 @@ mod sort;
 mod stat;
 mod stored_view;
 mod time_travel;
+mod transpose;
 mod udf;
 mod udtf;
 mod values;
@@ -205,6 +206,9 @@ impl PlanResolver<'_> {
                     .await?
             }
             QueryNode::Pivot(pivot) => self.resolve_query_pivot(pivot, state).await?,
+            QueryNode::Transpose(transpose) => {
+                self.resolve_query_transpose(transpose, state).await?
+            }
             QueryNode::Unpivot(unpivot) => self.resolve_query_unpivot(unpivot, state).await?,
             QueryNode::ToSchema { input, schema } => {
                 self.resolve_query_to_schema(*input, schema, state).await?

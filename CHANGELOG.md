@@ -953,6 +953,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `end-snapshot-id`, a read returns only the rows that appends added after one snapshot, up to another
   or the current one. The options were refused.
 
+- `df.transpose()` gives a row for each column and a column for each row, up to
+  `spark.sql.transposeMaxValues` (500) rows. It was rejected.
+
 - `*` and `t.*` as arguments of any function and in `IN` lists, as in `coalesce(*)`,
   `concat(t.*, 'x')`, `struct(* EXCEPT (b))` or `2 IN (*)`. They failed with "Physical plan does not
   support logical expression Wildcard". `count(t.*)` is refused, as in Spark.
