@@ -44,6 +44,8 @@ mod tests {
     mod computed_nans;
     mod constant_lambdas;
     mod copy_on_write;
+    mod create_table_like;
+
     mod correlated_subqueries;
     mod cte_names;
     mod date_arithmetic;

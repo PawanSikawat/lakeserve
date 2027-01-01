@@ -472,6 +472,12 @@ pub enum CommandNode {
         #[serde(flatten)]
         definition: TableDefinition,
     },
+    /// `CREATE TABLE ... LIKE source`.
+    CreateTableLike {
+        table: ObjectName,
+        source: ObjectName,
+        definition: TableDefinition,
+    },
     CreateTableAsSelect {
         table: ObjectName,
         #[serde(flatten)]
